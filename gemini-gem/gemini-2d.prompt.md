@@ -5405,7 +5405,9 @@ on('pressure', (d) => {
 
 on('emg', (d) => {
 
-  const vals = d.values || [0, 0, 0];
+  // values is [[ch1_samples], [ch2_samples], [ch3_samples]]; use the latest
+  // sample of each channel (a flat [n1, n2, n3] mock still works).
+  const vals = (d.values || [0, 0, 0]).map(v => Array.isArray(v) ? Number(v[v.length - 1] || 0) : Number(v || 0));
 
   const energy = (Math.abs(vals[0]) + Math.abs(vals[1]) + Math.abs(vals[2])) / 3;
 

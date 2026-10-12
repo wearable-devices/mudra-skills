@@ -3211,12 +3211,16 @@ function onImuGyro(d) {
 }
 
 function onEmg(d) {
+  // values is [[ch1_samples], [ch2_samples], [ch3_samples]] — one list per
+  // channel, ~18 samples each. Keep every sample; a flat [n1, n2, n3] (mock)
+  // still works.
   const v = Array.isArray(d.values) ? d.values : [0, 0, 0];
-  state.emg = [Number(v[0]||0), Number(v[1]||0), Number(v[2]||0)];
-
-  pushRing(sncHistory.ch0, state.emg[0]);
-  pushRing(sncHistory.ch1, state.emg[1]);
-  pushRing(sncHistory.ch2, state.emg[2]);
+  const chans = [0, 1, 2].map(i => Array.isArray(v[i]) ? v[i].map(Number) : [Number(v[i] || 0)]);
+  const rings = [sncHistory.ch0, sncHistory.ch1, sncHistory.ch2];
+  for (let i = 0; i < 3; i++) {
+    for (const sample of chans[i]) pushRing(rings[i], sample || 0);
+  }
+  state.emg = chans.map(c => c[c.length - 1] || 0);
 
   ui.sncUlnar.textContent = state.emg[0].toFixed(3);
   ui.sncMedian.textContent = state.emg[1].toFixed(3);
@@ -6593,10 +6597,16 @@ window.addEventListener('resize', resizeCanvases);
 /* ── Signal Handlers ───────────────────────────────────────── */
 on('emg', (d) => {
   if (frozen) return;
+  // values is [[ch1_samples], [ch2_samples], [ch3_samples]] — one list per
+  // channel, ~18 samples each. Shift every sample in; a flat [n1, n2, n3]
+  // (mock) still works.
   const vals = d.values || [0, 0, 0];
   for (let ch = 0; ch < 3; ch++) {
-    buffers[ch].copyWithin(0, 1);
-    buffers[ch][BUF_LEN - 1] = vals[ch];
+    const samples = Array.isArray(vals[ch]) ? vals[ch] : [vals[ch]];
+    for (const s of samples) {
+      buffers[ch].copyWithin(0, 1);
+      buffers[ch][BUF_LEN - 1] = Number(s) || 0;
+    }
   }
 });
 
@@ -10149,7 +10159,9 @@ on('pressure', (d) => {
 });
 
 on('emg', (d) => {
-  const vals = d.values || [0, 0, 0];
+  // values is [[ch1_samples], [ch2_samples], [ch3_samples]]; use the latest
+  // sample of each channel (a flat [n1, n2, n3] mock still works).
+  const vals = (d.values || [0, 0, 0]).map(v => Array.isArray(v) ? Number(v[v.length - 1] || 0) : Number(v || 0));
   const energy = (Math.abs(vals[0]) + Math.abs(vals[1]) + Math.abs(vals[2])) / 3;
   hue = Math.round((energy * 720) % 360);
   swatch.style.background = `hsl(${hue}, 80%, 55%)`;
