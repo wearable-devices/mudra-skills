@@ -130,10 +130,12 @@ a headset, depth, stereo, or spatial hand tracking.
 
 ### 1. Read build rules
 
-Read the complete `references/prompt.md` from the skill base directory.
-That file is the source of truth for signal protocol, dependency pins, MudraClient
+Read `references/prompt.md` from the skill base directory.
+That file is the source of truth for the signal protocol, dependency pins, MudraClient
 implementation, simulator panel, keyboard shortcuts, pre-write checklist, and binding patterns.
-Follow every rule in it.
+Follow every section in it except Section 9 and Section 18.
+
+Skip Section 9 (API key) and Section 18 (visible AI chat) unless the app uses Gemini or another LLM. When it does, read both sections and apply step 6 item 13. Do not skip the mode toggle, the onboarding markup, or the MudraClient snippet.
 
 ### 2. Parse input
 
@@ -145,51 +147,14 @@ If neither tag is present, infer them from the prompt language (Step 3).
 
 ### 3. Infer Mudra signals
 
-Map the user's intent to the required Mudra signals using the Signal Inference Reference
-in `references/prompt.md`. Enforce all grouping rules (Section 8 of prompt.md):
+Map the user's intent to Mudra signals using Section 8 of `references/prompt.md`. That section is the grouping, pressure mode, IMU bundle, and `imu_quaternion` rule. Follow it.
 
-- Discrete actions → `gesture` OR `button` (never both gesture+pressure)
-- Analog control → `direct_pressure` (Finger pressure 0–100, normalized 0–1; new continuous ungated stream; default) OR `pinch_pressure` (Finger pressure 0–100, normalized 0–1; original tap-to-release filtered stream) OR `button` (never both gesture+pressure). `direct_pressure` Requires firmware 6.0.12.11 and above.
-- Hand orientation / aiming / 1:1 rotation → `imu_quaternion` (standalone — no motion mode required). Requires firmware 6.0.12.11 and above.
-- Continuous directional movement → `navigation` + `button` (Pointer mode)
-- Directional swipes → `nav_direction` (Direction mode — a ~100 Hz stream; one action per swipe via `swipeFromFrame`)
-- Shake / acceleration / biometrics → `imu_acc` + `imu_gyro` + `snc` (EMG) (always all three together — IMU+Biometric bundle)
+Two details that section does not spell out:
 
-**Critical grouping rules:**
-1. `gesture` and pressure are mutually exclusive — pick one.
-2. `navigation` and `nav_direction` are mutually exclusive — pick one.
-3. The IMU+Biometric bundle (`imu_acc` + `imu_gyro` + `snc`) cannot combine with `navigation` or `nav_direction`.
-4. `imu_acc`, `imu_gyro`, and `snc` are always subscribed together — using any one requires all three.
-4a. **Pressure: pick exactly one; there is no bare `pressure` signal.**
-   Both are Finger pressure 0–100, normalized 0–1.
-   `direct_pressure` is the **new** continuous ungated stream —
-   always on, no tap/release gating. **Default.** Requires firmware
-   6.0.12.11 and above. `pinch_pressure` is the **original**
-   tap-to-release filtered stream (formerly named `pressure`): values
-   stream only between tap and release (starts on tap, falls off on
-   release, stops until the next tap). Works on older firmware. Use
-   `pinch_pressure` only for explicit commit-then-modulate
-   (grab-and-scale / pinch-to-zoom / hold-to-charge). Do not ask which
-   — infer it and state the choice in one clause. Sending `pressure`
-   returns `invalid_signal`.
-4b. **`imu_quaternion` (Hand Orientation) is exempt from rules 1–4.** It
-   is standalone, belongs to no bundle, requires no motion mode, and
-   combines freely with everything — including `navigation` and
-   `nav_direction`, which the IMU+Biometric bundle cannot. Use it for
-   aiming, ray direction, 1:1 mesh rotation, pose gating, and heading.
-   Requires firmware 6.0.12.11 and above. Its payload nests one level
-   deeper than the other IMU signals: `data.values` is a **list of
-   `[w, x, y, z]` samples** — read the latest with `values.at(-1)`, and
-   note three.js swaps the order to `new THREE.Quaternion(x, y, z, w)`.
-5. **Tap exclusivity** (within `gesture`): use `tap` OR `double_tap` —
-   **never both together** unless the user explicitly names both. `tap` is
-   the default; `double_tap` is only used when the user explicitly requests
-   it by name. When two distinct gesture actions are needed (e.g., forward +
-   backward), pair `tap` with `twist` — not with `double_tap`. Generic
-   synonyms ("tap", "click", "press") → `tap`.
+- **Tap exclusivity** (within `gesture`): use `tap` OR `double_tap`, never both, unless the user explicitly names both. `tap` is the default. When two distinct gesture actions are needed, pair `tap` with `twist`.
+- **Quaternion payload:** `data.values` is a list of `[w, x, y, z]` samples. Read the latest with `values.at(-1)`. three.js order is `new THREE.Quaternion(x, y, z, w)`.
 
-If the prompt maps to two incompatible groups, ask one disambiguation question — do not
-auto-pick silently. If no motion mode is needed, use mode = none.
+If the prompt maps to two incompatible groups, ask one disambiguation question. Do not auto-pick. If no motion mode is needed, use mode = none.
 
 ### 4. Pick motion mode
 
