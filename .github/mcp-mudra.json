@@ -1,5 +1,6 @@
 {
-  "//": "Mudra Studio MCP server running locally from mudra-server (server/server-mcp) with AUTH_DISABLED. Streamable HTTP, no token. The same process serves connection, licensing, streams, gesture_and_pressure, navigation, and ping.",
+  "//": "Mudra Studio MCP server running locally from mudra-server (server/server-mcp) with MCP_ENV=local AUTH_DISABLED=true. Streamable HTTP, no token. It serves link_app (the Mudra Link client for html, flutter, ios, java, python), studio_protocol, studio_skills, and ping. plan and the panel tools are listed only when the server runs with STANDALONE_SDK=true.",
+  "//release": "Release builds of Mudra Studio show the hosted server in the MCP row as <release host>/mcp: the same host as the server's MCP_RESOURCE_URL. The release host is not chosen yet. Do not add it to mcpServers: this file attaches the local server only.",
   "mcpServers": {
     "mudra": {
       "type": "http",
