@@ -26,11 +26,84 @@ Never use raw `new WebSocket(...)`.
 | `direct_pressure` | Analog | Finger pressure 0–100, normalized 0–1. **New** continuous ungated stream (always on). **Default.** Requires firmware 6.0.12.11 and above. |
 | `pinch_pressure` | Analog | Finger pressure 0–100, normalized 0–1. **Original** tap-to-release filtered stream. Works on older firmware. |
 | `navigation` | Motion (Pointer) | Continuous delta_x / delta_y cursor movement |
-| `nav_direction` | Motion (Direction) | Discrete directional swipes: None, Right, Left, Up, Down, Roll Left, Roll Right |
+| `nav_direction` | Motion (Direction) | Directional swipes, streamed at ~100 Hz: `None` at rest, a ~300 ms burst of Right, Left, Up, Down, Roll Left, or Roll Right per swipe — debounce with `swipeFromFrame` |
 | `imu_acc` | Motion (IMU) | Accelerometer values [x, y, z] m/s², frequency 1125 Hz |
 | `imu_gyro` | Motion (IMU) | Gyroscope values [x, y, z] deg/s, frequency 1125 Hz |
 | `imu_quaternion` | Orientation (standalone) | **Hand Orientation** — absolute unit quaternions. `values` is a **list** of `[w, x, y, z]` samples. Requires firmware 6.0.12.11 and above. |
-| `emg` | Biometric | 3 de-interleaved channel arrays [[ch1], [ch2], [ch3]] |
+| `snc` | Biometric (shown to users as **EMG**) | 3 de-interleaved channel arrays [[ch1], [ch2], [ch3]] |
+
+**Hard rule — EMG is `snc` on the wire.** The signal users know as "EMG"
+has the wire name `snc` (SNC — Sensorized Neuromusculature Complex).
+Subscribe with `snc`; frames arrive as `type: "snc"`; `get_status` reports
+it under `subscriptions.snc`. All UI text says "EMG". **Never send `emg`** —
+it is not a signal name and the server rejects it, so an `emg` handler never
+fires. Every generated app declares, exactly once at module scope:
+
+```js
+const SIGNAL_EMG = 'snc'; // shown to users as EMG
+```
+
+and uses `SIGNAL_EMG` for every `mudra.subscribe()`, `mudra.on()`,
+`msg.type` check, subscription key, and signal array. Never write a bare
+`'emg'` or `'snc'` string for it in JS. Display text, CSS classes, and
+function names keep saying EMG.
+
+**Required pattern — debounce `nav_direction` with `swipeFromFrame`.** `nav_direction` is
+**not** a discrete event. MudraLink streams it at ~100 Hz while subscribed:
+`direction` is `'None'` at rest, and one swipe is a ~300 ms burst of ~30
+frames carrying the same direction. Acting on every non-`'None'` frame fires
+~30 actions per swipe. Every app that subscribes to `nav_direction` includes
+this function unchanged and routes **every** frame through it — one action per
+swipe, never per frame:
+
+```js
+// nav_direction streams ~100 Hz: 'None' at rest, a burst of one direction per swipe (~300 ms).
+const SWIPE_LOCK_MS  = 400;  // after a swipe, ignore everything (return swing, flicker)
+const SWIPE_REARM_MS = 150;  // 'None' must hold this long before the next swipe can fire
+let swipeArmed = true, lockedUntil = 0, noneSince = null;
+
+function swipeFromFrame(data) {
+  const dir = data.direction;
+  const now = data.timestamp ?? Date.now();   // server clock, unaffected by WebSocket batching
+  if (dir === 'None') {
+    noneSince ??= now;
+    if (!swipeArmed && now >= lockedUntil && now - noneSince >= SWIPE_REARM_MS) swipeArmed = true;
+    return null;
+  }
+  noneSince = null;
+  if (!swipeArmed || now < lockedUntil) return null;
+  swipeArmed = false;
+  lockedUntil = now + SWIPE_LOCK_MS;
+  return dir;  // fires exactly once per swipe
+}
+
+// one action per swipe, never per frame
+mudra.on('nav_direction', (data) => {
+  const swipe = swipeFromFrame(data);       // null for every frame but the first of a swipe
+  if (swipe) onSwipe(swipe);                // 'Right' | 'Left' | 'Up' | 'Down' | 'Roll Left' | 'Roll Right'
+});
+```
+
+Sim-panel buttons and keyboard fallbacks either call `onSwipe(direction)`
+directly (one click is one swipe) or, when they must use the same path as
+real frames, inject a **whole** swipe — the direction burst and the trailing
+`'None'` frames — because `swipeFromFrame` re-arms only after `'None'` has
+held for 150 ms. A single synthetic frame fires once and then locks forever:
+
+```js
+// Sim panel / keyboard: inject one swipe the way the band streams it — 300 ms of the
+// direction, then 300 ms of 'None' (enough to pass SWIPE_LOCK_MS and re-arm swipeFromFrame).
+function simSwipe(direction, emitFrame) {
+  const t0 = Date.now();
+  for (let i = 0; i < 60; i++) {
+    setTimeout(() => emitFrame({ direction: i < 30 ? direction : 'None', timestamp: t0 + i * 10 }), i * 10);
+  }
+}
+```
+
+Mocks stream `nav_direction` the same way (`'None'` at rest, a ~300 ms burst
+per swipe). `validate.mjs` fails any example that subscribes to
+`nav_direction` without `swipeFromFrame`.
 
 **`pressure` is not a signal name.** It was the old name for
 `pinch_pressure`. Both signals are Finger pressure 0–100, normalized 0–1.
@@ -55,7 +128,6 @@ Send one command per signal — never use plural `signals`, arrays, or batch com
 ```js
 // CORRECT
 ws.send(JSON.stringify({ command: 'subscribe', signal: 'gesture' }));
-ws.send(JSON.stringify({ command: 'subscribe', signal: 'direct_pressure' }));
 ws.send(JSON.stringify({ command: 'subscribe', signal: 'imu_quaternion' }));
 
 // WRONG — never do this
@@ -96,11 +168,11 @@ ws.send(JSON.stringify({ command: 'subscribe', signal: 'pressure' }));
 // imu_gyro
 { type: 'imu_gyro', data: { values: [x, y, z], frequency: number, frequency_std: number, timestamp }, timestamp }
 
-// emg  — extend rolling buffers (500 samples/channel) with all samples per callback
-{ type: 'emg', data: { values: [[ch1_samples], [ch2_samples], [ch3_samples]], frequency: number, frequency_std: number, timestamp }, timestamp }
+// snc (EMG; match as SIGNAL_EMG) — extend rolling buffers (500 samples/channel) with all samples per callback
+{ type: 'snc', data: { values: [[ch1_samples], [ch2_samples], [ch3_samples]], frequency: number, frequency_std: number, timestamp }, timestamp }
 
 // status — response to get_status command
-{ type: 'status', data: { device: { name, address, battery, charging, firmware, serial_number, hand, state, firmware_config: { target, active } }, subscriptions: { emg, imu_acc, imu_gyro, imu_quaternion, direct_pressure, pinch_pressure, gesture, navigation, nav_direction, button } }, timestamp }
+{ type: 'status', data: { device: { name, address, battery, charging, firmware, serial_number, hand, state, firmware_config: { target, active } }, subscriptions: { snc, imu_acc, imu_gyro, imu_quaternion, direct_pressure, pinch_pressure, gesture, navigation, nav_direction, button } }, timestamp }
 
 // subscription_status — response to subscribe/unsubscribe
 { type: 'subscription_status', data: { signal: string, subscribed: boolean }, timestamp }
@@ -179,10 +251,9 @@ const mudra = new MudraClient();
 class MainScript extends xb.Script {
   init() {
     // Register signal handlers and subscribe here, AFTER scene objects are created
+    // gesture and pressure are mutually exclusive — this app uses gesture only
     mudra.on('gesture', (data) => { /* handle tap / twist / etc. */ });
-    mudra.on('pressure', (data) => { /* handle finger pressure */ });
     mudra.subscribe('gesture');
-    mudra.subscribe('pressure');
   }
   update() { /* called every frame by xb */ }
 }
@@ -490,11 +561,11 @@ checklist failure (see Section 10, item 6).
 | `gesture` | `Tap`, `2Tap`, `Twist`, `2Twist` |
 | `nav_direction` | `↑`, `↓`, `←`, `→`, `Roll L`, `Roll R` |
 | `navigation` | `↑`, `↓`, `←`, `→` (each emits one delta event of ±3 — gentle/low-sensitivity default; raise per-app only if the prompt explicitly asks for fast/snappy movement) |
-| `pressure` | Slider `0–100` (label shows current value) |
+| `direct_pressure` / `pinch_pressure` (whichever one is subscribed) | Slider `0–100` (label shows current value) |
 | `button` | `Press`, `Release` |
 | `imu_acc` | `Tilt X+`, `Tilt X−`, `Tilt Y+`, `Tilt Y−` (5-frame burst at ±2 m/s²) |
 | `imu_gyro` | `Rot X+`, `Rot X−`, `Rot Y+`, `Rot Y−` (5-frame burst at ±10 deg/s) |
-| `emg` | `Spike` (burst of elevated samples on all 3 channels) |
+| `snc` (`SIGNAL_EMG`, labelled "EMG") | `Spike` (burst of elevated samples on all 3 channels) |
 
 ### Button firing rules
 
@@ -534,12 +605,12 @@ pressureSlider.addEventListener('input', () => {
 |-----|----------------|
 | `Space` | `gesture` → tap |
 | `Shift` | `button` → press (keydown) / release (keyup) |
-| `[` | `pressure` decrease (−10, min 0) |
-| `]` | `pressure` increase (+10, max 100) |
-| `i` | `nav_direction` → Up OR `navigation` delta_y +3 |
-| `k` | `nav_direction` → Down OR `navigation` delta_y −3 |
-| `j` | `nav_direction` → Left OR `navigation` delta_x −3 |
-| `l` | `nav_direction` → Right OR `navigation` delta_x +3 |
+| `[` | `direct_pressure` / `pinch_pressure` decrease (−10, min 0) |
+| `]` | `direct_pressure` / `pinch_pressure` increase (+10, max 100) |
+| `i` | `nav_direction` → one Up swipe (`simSwipe`) OR `navigation` delta_y +3 |
+| `k` | `nav_direction` → one Down swipe (`simSwipe`) OR `navigation` delta_y −3 |
+| `j` | `nav_direction` → one Left swipe (`simSwipe`) OR `navigation` delta_x −3 |
+| `l` | `nav_direction` → one Right swipe (`simSwipe`) OR `navigation` delta_x +3 |
 
 **Navigation sensitivity default**: keyboard `I`/`J`/`K`/`L` and sim panel
 buttons emit deltas of **±3** per event (gentle / low-sensitivity
@@ -629,26 +700,31 @@ those, especially the reserved set above (WASD, arrows, Q/E/R, mouse).
 
 | Group | Signals | Combine freely with |
 |-------|---------|---------------------|
-| **Pointer** | `navigation`, `button` | `gesture` OR `button` (not `pressure` if `gesture` is used) |
-| **Direction** | `nav_direction` | `gesture` OR `pressure` OR `button` (but not `gesture`+`pressure` together) |
-| **IMU+Biometric** | `imu_acc`, `imu_gyro`, `emg` | `gesture` OR `pressure` OR `button` (but not `gesture`+`pressure` together) |
-| *(none)* | — | `gesture` OR `pressure` OR `button` (but not `gesture`+`pressure` together) |
+| **Pointer** | `navigation`, `button` | `gesture` OR `button` (no pressure mode if `gesture` is used) |
+| **Direction** | `nav_direction` | `gesture` OR one pressure mode (`direct_pressure` / `pinch_pressure`) — never both |
+| **IMU+Biometric** | `imu_acc`, `imu_gyro`, `snc` | `gesture` OR one pressure mode OR `button` (but not `gesture` + a pressure mode together) |
+| *(none)* | — | `gesture` OR one pressure mode OR `button` (but not `gesture` + a pressure mode together) |
 
 ### Bundling rule — IMU+Biometric (CRITICAL)
 
-`imu_acc`, `imu_gyro`, and `emg` are an **inseparable bundle**. If the user's prompt
+`imu_acc`, `imu_gyro`, and `snc` (EMG) are an **inseparable bundle**. If the user's prompt
 implies any one of them, subscribe to **all three**. Never subscribe to only one or
 two of them.
 
 ```js
+const SIGNAL_EMG = 'snc'; // shown to users as EMG (module scope, declared once)
+
 // CORRECT — all three always together
 mudra.subscribe('imu_acc');
 mudra.subscribe('imu_gyro');
-mudra.subscribe('emg');
+mudra.subscribe(SIGNAL_EMG);
 
 // WRONG — partial subscriptions
-mudra.subscribe('emg');                   // missing imu_acc and imu_gyro
-mudra.subscribe('imu_acc');               // missing imu_gyro and emg
+mudra.subscribe(SIGNAL_EMG);              // missing imu_acc and imu_gyro
+mudra.subscribe('imu_acc');               // missing imu_gyro and SIGNAL_EMG
+
+// WRONG — 'emg' is the display name, not the wire name; the server rejects it
+mudra.subscribe('emg');
 ```
 
 ### Hand Orientation — `imu_quaternion` (standalone)
@@ -667,22 +743,24 @@ Pick exactly one. There is no bare `pressure` signal.
 
 ### XOR rules (all non-negotiable)
 
-1. **Gesture ⊕ Pressure** — an app may use `gesture` OR `pressure`, never both.
+1. **Gesture ⊕ Pressure** — an app may use `gesture` OR one pressure mode (`direct_pressure` / `pinch_pressure`), never both.
 2. **Navigation ⊕ Nav_direction** — an app may use `navigation` OR `nav_direction`, never both.
-3. **Pointer/Direction ⊕ IMU+Biometric** — `navigation` and `nav_direction` cannot be combined with the IMU+Biometric bundle (`imu_acc`/`imu_gyro`/`emg`).
+3. **Pointer/Direction ⊕ IMU+Biometric** — `navigation` and `nav_direction` cannot be combined with the IMU+Biometric bundle (`imu_acc`/`imu_gyro`/`snc`).
 
 ### Illegal combinations
 
 ```
 // REJECT these signal sets
-gesture + pressure
+gesture + direct_pressure
+gesture + pinch_pressure
+direct_pressure + pinch_pressure
 navigation + nav_direction
 navigation + imu_acc
 navigation + imu_gyro
-navigation + emg
+navigation + snc
 nav_direction + imu_acc
 nav_direction + imu_gyro
-nav_direction + emg
+nav_direction + snc
 button + nav_direction        // button belongs to Pointer mode only
 ```
 
@@ -690,15 +768,16 @@ button + nav_direction        // button belongs to Pointer mode only
 
 ```
 gesture + button
-pressure + button
+direct_pressure + button
+pinch_pressure + button
 navigation + button
 navigation + button + gesture
 nav_direction
-nav_direction + pressure + button
-imu_acc + imu_gyro + emg
-imu_acc + imu_gyro + emg + gesture
-imu_acc + imu_gyro + emg + button
-imu_acc + imu_gyro + emg + pressure + button
+nav_direction + direct_pressure
+imu_acc + imu_gyro + snc
+imu_acc + imu_gyro + snc + gesture
+imu_acc + imu_gyro + snc + button
+imu_acc + imu_gyro + snc + direct_pressure + button
 ```
 
 ### Inference priority for ties
@@ -909,25 +988,29 @@ mudra.on('gesture', (data) => {
 mudra.subscribe('gesture');
 ```
 
-### pressure → scale / color mapping
+### direct_pressure → scale / color mapping
 
 ```js
-// In init():
-mudra.on('pressure', (data) => {
+// In init(): direct_pressure is the default pressure mode (use pinch_pressure only
+// for grab-and-hold). Never alongside gesture.
+mudra.on('direct_pressure', (data) => {
   const s = 0.5 + data.normalized * 1.5;           // scale 0.5 … 2.0
   this.mesh.scale.setScalar(s);
   const hue = data.normalized * 0.8;               // hue 0 (red) … 0.8 (blue)
   this.mesh.material.color.setHSL(hue, 0.9, 0.5);
 });
-mudra.subscribe('pressure');
+mudra.subscribe('direct_pressure');
 ```
 
 ### nav_direction → spatial menu step
 
 ```js
-// In init():
+// In init(): nav_direction streams ~100 Hz — one menu step per swipe, never per frame
+// (swipeFromFrame is defined once at module scope — see the required pattern above)
 mudra.on('nav_direction', (data) => {
-  switch (data.direction) {
+  const swipe = swipeFromFrame(data);
+  if (!swipe) return;
+  switch (swipe) {
     case 'Up':    this.menuIndex = Math.max(0, this.menuIndex - 1); break;
     case 'Down':  this.menuIndex = Math.min(this.items.length - 1, this.menuIndex + 1); break;
     case 'Right': this.selectItem(this.menuIndex); break;
@@ -938,12 +1021,13 @@ mudra.on('nav_direction', (data) => {
 mudra.subscribe('nav_direction');
 ```
 
-### imu_acc + imu_gyro + emg bundle → subscribe all three together
+### imu_acc + imu_gyro + snc (EMG) bundle → subscribe all three together
 
-`imu_acc`, `imu_gyro`, and `emg` are always subscribed together. Register handlers
+`imu_acc`, `imu_gyro`, and `snc` (EMG) are always subscribed together. Register handlers
 for each signal you actually use in the app, but always send all three subscribe commands.
 
 ```js
+// Module scope: const SIGNAL_EMG = 'snc'; // shown to users as EMG
 // In init():
 mudra.on('imu_acc', (data) => {
   const [ax, ay] = data.values;
@@ -954,7 +1038,7 @@ mudra.on('imu_gyro', (data) => {
   const [gx] = data.values;
   this.mesh.rotation.y += gx * 0.001;
 });
-mudra.on('emg', (data) => {
+mudra.on(SIGNAL_EMG, (data) => {
   const ch1 = data.values[0];
   const latest = ch1[ch1.length - 1];               // most recent sample
   const norm = Math.min(1, Math.abs(latest) / 500); // normalize
@@ -963,7 +1047,7 @@ mudra.on('emg', (data) => {
 // ALWAYS subscribe all three — they form an inseparable bundle
 mudra.subscribe('imu_acc');
 mudra.subscribe('imu_gyro');
-mudra.subscribe('emg');
+mudra.subscribe(SIGNAL_EMG);
 ```
 
 ### navigation → continuous cursor / pan
@@ -1500,7 +1584,7 @@ Each row has four required fields:
 - **`action`** — the behavior in plain English (NOT the control name).
 - **`mudra`** — the Mudra control prose (`"Tap"`, `"Twist"`, `"Press 70%"`, `"Tilt left"`).
 - **`manual`** — keyboard / mouse fallback. Use `"—"` (em dash) if there is no Manual equivalent (common in XR for camera / look controls).
-- **`mode`** — one of: `gesture` | `button` | `pressure` | `navigation` | `nav_direction` | `imu_acc` | `imu_gyro` | `emg`.
+- **`mode`** — one of: `gesture` | `button` | `direct_pressure` | `pinch_pressure` | `navigation` | `nav_direction` | `imu_acc` | `imu_gyro` | `snc` (write it as `mode: SIGNAL_EMG`). `pressure` and `emg` are **not** signal names.
 
 ### App-aware filter — STRICT (feature 008, FR-010)
 

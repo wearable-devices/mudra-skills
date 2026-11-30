@@ -137,9 +137,11 @@
 <script>
 /* ── Mudra Protocol Connection (v2) ────────────────────────── */
 const WS_URL = 'ws://127.0.0.1:8766';
-const SIGNALS = ['imu_acc', 'imu_gyro', 'pressure', 'gesture'];
+const SIGNAL_EMG = 'snc'; // shown to users as EMG
+// IMU+Biometric bundle (imu_acc + imu_gyro + snc) is inseparable; gesture drives the actions.
+const SIGNALS = ['imu_acc', 'imu_gyro', SIGNAL_EMG, 'gesture'];
 
-let ws, reconnectTimer, simTimer;
+let ws, reconnectTimer, simTimer, statusTimer;
 let wsOpen = false, deviceReady = false, simulating = true;
 const bus = {};
 
@@ -153,18 +155,25 @@ function connect() {
     ws.onopen = () => {
       wsOpen = true; stopSim(); updateStatus();
       SIGNALS.forEach(s => send({ command: 'subscribe', signal: s }));
+      // The server sends no unsolicited frames: ask for band state now, then every 2 s
+      send({ command: 'get_status' });
+      clearInterval(statusTimer);
+      statusTimer = setInterval(() => send({ command: 'get_status' }), 2000);
     };
     ws.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data);
-        if (msg.type === 'connection_status') {
-          deviceReady = msg.data?.status === 'connected';
+        if (msg.type === 'status') {
+          // get_status response — the band is connected only when it reports firmware + serial
+          const dev = msg.data?.device || {};
+          deviceReady = Boolean(dev.firmware && dev.serial_number);
           updateStatus(); return;
         }
         emit(msg.type, msg.data);
       } catch {}
     };
     ws.onclose = () => {
+      clearInterval(statusTimer);
       wsOpen = false; deviceReady = false; updateStatus();
       startSim();
       clearTimeout(reconnectTimer);
@@ -206,8 +215,6 @@ function startSim() {
       ],
       frequency: 100, timestamp: Date.now()
     });
-    const n = Math.max(0, Math.min(1, 0.5 + 0.2 * Math.sin(t * 0.25)));
-    emit('pressure', { value: Math.round(n * 100), normalized: n, timestamp: Date.now() });
     if (Math.random() < 0.002) {
       const g = ['tap', 'double_tap', 'twist', 'double_twist'];
       emit('gesture', { type: g[Math.floor(Math.random() * g.length)], confidence: 0.7 + Math.random() * 0.3, timestamp: Date.now() });
@@ -290,12 +297,14 @@ on('imu_gyro', (d) => {
   spinSpeed = vals[2] * 2;
 });
 
-on('pressure', (d) => {
+// Not a Mudra signal here: gesture and pressure are mutually exclusive, and this app is
+// gesture-driven. The [ ] keys still adjust the zoom locally.
+function setZoom(d) {
   pressure = Math.max(0, Math.min(1, d.normalized ?? d.value / 100));
   pressVal.textContent = Math.round(pressure * 100) + '%';
   pressFill.style.width = Math.round(pressure * 100) + '%';
   scale = 0.5 + pressure * 1.5;
-});
+}
 
 on('gesture', (d) => {
   const type = d.type || 'unknown';
@@ -345,11 +354,11 @@ document.addEventListener('keydown', (e) => {
   if (e.code === 'KeyT') triggerGesture('twist');
   if (e.key === ']') {
     pressure = Math.min(1, pressure + 0.08);
-    emit('pressure', { value: Math.round(pressure * 100), normalized: pressure, timestamp: Date.now() });
+    setZoom({ value: Math.round(pressure * 100), normalized: pressure, timestamp: Date.now() });
   }
   if (e.key === '[') {
     pressure = Math.max(0, pressure - 0.08);
-    emit('pressure', { value: Math.round(pressure * 100), normalized: pressure, timestamp: Date.now() });
+    setZoom({ value: Math.round(pressure * 100), normalized: pressure, timestamp: Date.now() });
   }
 });
 

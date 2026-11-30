@@ -27,11 +27,20 @@ UX feel, correct protocol usage, and a fast testing loop.
 
 2. Select signals and enforce compatibility:
    - Map discrete actions → `gesture` or `button`
-   - Map analog control → `pressure`
+   - Map analog control → `direct_pressure` (default) or `pinch_pressure` —
+     **exactly one**. There is no bare `pressure` signal; sending it returns
+     `invalid_signal`. Both are Finger pressure 0–100, normalized 0–1.
+     `direct_pressure` is the continuous ungated stream (requires firmware
+     6.0.12.11 and above). `pinch_pressure` is the original tap-to-release
+     stream (works on older firmware) — use it only for grab-and-hold
+     (grab-and-scale, pinch-to-zoom, hold-to-charge).
    - Map directional control → `navigation`
-   - Map directional gestures → `nav_direction`
+   - Map directional gestures → `nav_direction` — a ~100 Hz stream, not
+     discrete events: every app debounces it with `swipeFromFrame` (see the
+     required pattern below) so each swipe triggers exactly one action
    - Map orientation/rotation → `imu_acc` + `imu_gyro`
-   - Map biometric use cases → `emg` — **note**: EMG data arrives
+   - Map biometric use cases → `snc` (the EMG signal — always referenced as
+     `SIGNAL_EMG`; see the hard rule below) — **note**: EMG data arrives
      as 3 de-interleaved channel arrays
      `[[ch1_samples], [ch2_samples], [ch3_samples]]`, not a flat
      array. Each message contains a batch of samples per channel.
@@ -45,9 +54,78 @@ UX feel, correct protocol usage, and a fast testing loop.
    - Subscribe **one signal per command**, using the key `signal` (singular):
      `{ "command": "subscribe", "signal": "<name>" }`
    - **NEVER** use `signals` (plural), arrays, or batch subscribe commands
-   - Valid subscribable signals (8 total — `battery` is NOT subscribable):
-     `gesture`, `button`, `pressure`, `navigation`,
-     `nav_direction`, `imu_acc`, `imu_gyro`, `emg`
+   - Valid subscribable signals (10 total — `battery` is NOT subscribable):
+     `gesture`, `button`, `direct_pressure`, `pinch_pressure`, `navigation`,
+     `nav_direction`, `imu_acc`, `imu_gyro`, `imu_quaternion`, `snc`
+   - **Hard rule — EMG is `snc` on the wire.** The signal users know as
+     "EMG" has the wire name `snc` (SNC — Sensorized Neuromusculature
+     Complex). Subscribe with `snc`; frames arrive as `type: "snc"`;
+     `get_status` reports it under `subscriptions.snc`. All UI text says
+     "EMG". **Never send `emg`** — it is not a signal name and the server
+     rejects it, so an `emg` handler never fires. Every generated app
+     declares `const SIGNAL_EMG = 'snc'; // shown to users as EMG` **exactly
+     once** at the top of its script (a second `const` declaration is a
+     SyntaxError that kills the whole app) and uses `SIGNAL_EMG` for every
+     subscribe, `msg.type` check and `case` label, subscriptions key, signal
+     array, and `on()`/`emit()` key. Never write a bare `'emg'` or `'snc'`
+     string for it in JS. Display text, CSS classes, and function names keep
+     saying EMG.
+   - **Required pattern — debounce `nav_direction` with `swipeFromFrame`.** `nav_direction` is
+     **not** a discrete event. MudraLink streams it at ~100 Hz while subscribed:
+     `direction` is `'None'` at rest, and one swipe is a ~300 ms burst of ~30
+     frames carrying the same direction. Acting on every non-`'None'` frame fires
+     ~30 actions per swipe. Every app that subscribes to `nav_direction` includes
+     this function unchanged and routes **every** frame through it — one action per
+     swipe, never per frame:
+
+     ```js
+     // nav_direction streams ~100 Hz: 'None' at rest, a burst of one direction per swipe (~300 ms).
+     const SWIPE_LOCK_MS  = 400;  // after a swipe, ignore everything (return swing, flicker)
+     const SWIPE_REARM_MS = 150;  // 'None' must hold this long before the next swipe can fire
+     let swipeArmed = true, lockedUntil = 0, noneSince = null;
+
+     function swipeFromFrame(data) {
+       const dir = data.direction;
+       const now = data.timestamp ?? Date.now();   // server clock, unaffected by WebSocket batching
+       if (dir === 'None') {
+         noneSince ??= now;
+         if (!swipeArmed && now >= lockedUntil && now - noneSince >= SWIPE_REARM_MS) swipeArmed = true;
+         return null;
+       }
+       noneSince = null;
+       if (!swipeArmed || now < lockedUntil) return null;
+       swipeArmed = false;
+       lockedUntil = now + SWIPE_LOCK_MS;
+       return dir;  // fires exactly once per swipe
+     }
+
+     // in ws.onmessage — one action per swipe, never per frame
+     if (msg.type === 'nav_direction') {
+       const swipe = swipeFromFrame(msg.data);   // null for every frame but the first of a swipe
+       if (swipe) onSwipe(swipe);                // 'Right' | 'Left' | 'Up' | 'Down' | 'Roll Left' | 'Roll Right'
+     }
+     ```
+
+     Sim-panel buttons and keyboard fallbacks either call `onSwipe(direction)`
+     directly (one click is one swipe) or, when they must use the same path as
+     real frames, inject a **whole** swipe — the direction burst and the trailing
+     `'None'` frames — because `swipeFromFrame` re-arms only after `'None'` has
+     held for 150 ms. A single synthetic frame fires once and then locks forever:
+
+     ```js
+     // Sim panel / keyboard: inject one swipe the way the band streams it — 300 ms of the
+     // direction, then 300 ms of 'None' (enough to pass SWIPE_LOCK_MS and re-arm swipeFromFrame).
+     function simSwipe(direction, emitFrame) {
+       const t0 = Date.now();
+       for (let i = 0; i < 60; i++) {
+         setTimeout(() => emitFrame({ direction: i < 30 ? direction : 'None', timestamp: t0 + i * 10 }), i * 10);
+       }
+     }
+     ```
+
+     Mocks stream `nav_direction` the same way (`'None'` at rest, a ~300 ms burst
+     per swipe). `validate.mjs` fails any example that subscribes to
+     `nav_direction` without `swipeFromFrame`.
    - Full command surface: `subscribe`, `unsubscribe`,
      `get_subscriptions`, `get_status`, `status`, `get_device_info`,
      `trigger_gesture`
@@ -74,7 +152,8 @@ UX feel, correct protocol usage, and a fast testing loop.
 Unless the user explicitly asks for a different signal, every generated
 app MUST restrict itself to **at most these four signals**:
 
-1. `pressure`
+1. `direct_pressure` (or `pinch_pressure` for grab-and-hold — exactly one
+   pressure mode; there is no bare `pressure` signal)
 2. `gesture` filtered to **`tap`** only
 3. `gesture` filtered to **`double_tap`** only
 4. **One** directional signal — either `nav_direction` **or** `navigation`,
@@ -90,7 +169,7 @@ pair `tap` with `twist` — not with `double_tap`. Generic synonyms ("tap",
 
 Drop any of the four when the concept does not need it (e.g. a pure
 tap-counter subscribes to `gesture` only). All other signals
-(`button`, `imu_acc`, `imu_gyro`, `emg`) and other gesture
+(`button`, `imu_acc`, `imu_gyro`, `snc`) and other gesture
 subtypes (`twist`, `double_twist`, …) are **off by default** — only
 include them when the user names them, names a synonym from the Signal
 Inference Reference below, or describes an interaction that genuinely
@@ -106,38 +185,46 @@ subscribes to — never render buttons for signals that are not wired.
 
 - **Pointer mode**: `navigation` + `button`
 - **Direction mode**: `nav_direction`
-- **IMU+Biometric bundle**: `imu_acc` + `imu_gyro` + `emg` (always all three)
+- **IMU+Biometric bundle**: `imu_acc` + `imu_gyro` + `snc` (always all three; `snc` is EMG)
 
 ### Bundling rule — IMU+Biometric (CRITICAL)
 
-`imu_acc`, `imu_gyro`, and `emg` are an **inseparable bundle**. If the
+`imu_acc`, `imu_gyro`, and `snc` (EMG) are an **inseparable bundle**. If the
 user wants any one of them, subscribe to **all three**. Never subscribe
 to only one or two.
 
 ```js
+const SIGNAL_EMG = 'snc'; // shown to users as EMG
+
 // CORRECT — all three together
 ws.send(JSON.stringify({ command: 'subscribe', signal: 'imu_acc' }));
 ws.send(JSON.stringify({ command: 'subscribe', signal: 'imu_gyro' }));
-ws.send(JSON.stringify({ command: 'subscribe', signal: 'emg' }));
+ws.send(JSON.stringify({ command: 'subscribe', signal: SIGNAL_EMG }));
 
 // WRONG — partial subscriptions
-ws.send(JSON.stringify({ command: 'subscribe', signal: 'emg' }));        // missing imu_acc + imu_gyro
-ws.send(JSON.stringify({ command: 'subscribe', signal: 'imu_acc' }));    // missing imu_gyro + emg
+ws.send(JSON.stringify({ command: 'subscribe', signal: SIGNAL_EMG }));   // missing imu_acc + imu_gyro
+ws.send(JSON.stringify({ command: 'subscribe', signal: 'imu_acc' }));    // missing imu_gyro + SIGNAL_EMG
+
+// WRONG — 'emg' is the display name, not the wire name; the server rejects it
+ws.send(JSON.stringify({ command: 'subscribe', signal: 'emg' }));
 ```
 
 ### XOR rules (all non-negotiable)
 
-1. **`gesture` ⊕ `pressure`** — pick one; never combine them.
+1. **`gesture` ⊕ pressure** — pick one; never combine `gesture` with
+   `direct_pressure` or `pinch_pressure`. The two pressure modes are also
+   mutually exclusive.
 2. **`navigation` ⊕ `nav_direction`** — pick one; never combine them.
 3. **(`navigation` or `nav_direction`) ⊕ IMU+Biometric bundle** — directional
-   motion signals cannot be combined with the IMU+Biometric bundle (`imu_acc`/`imu_gyro`/`emg`).
+   motion signals cannot be combined with the IMU+Biometric bundle (`imu_acc`/`imu_gyro`/`snc`).
 
 ### Never combine
 
-- `gesture` + `pressure`
+- `gesture` + `direct_pressure` / `pinch_pressure`
+- `direct_pressure` + `pinch_pressure`
 - `navigation` + `nav_direction`
-- `navigation` + `imu_acc` / `imu_gyro` / `emg`
-- `nav_direction` + `imu_acc` / `imu_gyro` / `emg`
+- `navigation` + `imu_acc` / `imu_gyro` / `snc`
+- `nav_direction` + `imu_acc` / `imu_gyro` / `snc`
 - `button` + `nav_direction`
 
 ### Free-combining signals
@@ -192,7 +279,7 @@ explicitly asks for fast/snappy movement (racing, arcade-twitch, etc.).
 | Sim panel `↑` / `↓` / `←` / `→` button click | **`±3` per click** | Single delta event per click, magnitude 3. |
 | Cursor / pan multiplier on inbound `navigation` deltas | **`0.002`** | Apply to `delta_x` / `delta_y` before adding to position. |
 | Accumulator-based scrolling (`navAccX`, `navAccY`) | Multiply incoming delta by **`0.4`** before accumulating | Smooths out fast bursts. |
-| `nav_direction` step (per discrete swipe) | **1 unit** | Always discrete — do not scale. |
+| `nav_direction` step (per swipe returned by `swipeFromFrame`) | **1 unit** | One step per swipe, never per frame — do not scale. |
 
 Always express the multiplier as a named constant (`NAV_SENSITIVITY`,
 `SCROLL_SENSITIVITY`, etc.) so the value is easy to find and tune.
@@ -226,11 +313,11 @@ Every generated app MUST include a **compact, always-visible simulator panel** w
 | `gesture` | `Tap`, `2Tap`, `Twist`, `2Twist` |
 | `nav_direction` | `↑`, `↓`, `←`, `→`, `Roll L`, `Roll R` |
 | `navigation` | `↑`, `↓`, `←`, `→` — each click emits **one** delta event with magnitude **`±3`** (matches keyboard `step = 3` and the Navigation sensitivity defaults table above). Never use larger magnitudes here unless the prompt explicitly asks for fast/snappy navigation. |
-| `pressure` | Slider `0–100%` (or `−` / `+` buttons if horizontal space is tight) |
+| `direct_pressure` / `pinch_pressure` (whichever one is subscribed) | Slider `0–100%` (or `−` / `+` buttons if horizontal space is tight) |
 | `button` | `Press`, `Release` |
 | `imu_acc` | `Tilt X`, `Tilt Y`, `Tilt Z` — each fires a **5-frame burst at ±2 m/s²** on the chosen axis |
 | `imu_gyro` | `Rot X`, `Rot Y`, `Rot Z` — each fires a **5-frame burst at ±10 deg/s** on the chosen axis |
-| `emg` | `Spike` — injects a burst of elevated samples on all 3 channels (ulnar, median, radial) |
+| `snc` (`SIGNAL_EMG`, labelled "EMG") | `Spike` — injects a burst of elevated samples on all 3 channels (ulnar, median, radial) |
 
 **How each button must fire**
 
@@ -238,8 +325,8 @@ Every generated app MUST include a **compact, always-visible simulator panel** w
 - **All other signals** → emit locally by calling the same handler `ws.onmessage` would dispatch. Example:
   ```js
   function simDir(direction) {
-    // same path the real signal would take
-    handleNavDirection({ direction, timestamp: Date.now() });
+    // same path the real signal would take — a whole swipe (burst + 'None'), see simSwipe
+    simSwipe(direction, handleNavDirection);
     hudDir.textContent = direction;
   }
   ```
@@ -361,8 +448,10 @@ Outbound:
 - Re-issue ALL subscribes on every (re-)connect.
 
 Inbound shape: `{ "type": "...", "data": { ... }, "timestamp": <ms> }`.
-Handle types: `gesture`, `pressure`, `navigation`, `nav_direction`,
-`button`, `imu_acc`, `imu_gyro`, `emg`, `status`, `error`.
+Handle types: `gesture`, `direct_pressure`, `pinch_pressure`, `navigation`,
+`nav_direction`, `button`, `imu_acc`, `imu_gyro`, `imu_quaternion`,
+`snc` (EMG — match it as `SIGNAL_EMG`), `status`, `error`. The frame `type`
+always mirrors the subscribed signal name — there is no `pressure` or `emg` frame.
 `battery` is not a signal type. `connection_status` is not sent by the new server.
 Anything else: log + ignore.
 
@@ -486,13 +575,18 @@ Every generated app MUST render these three elements at all times:
   function dispatch(msg) {
     switch (msg.type) {
       case "gesture":       handleGesture(msg.data); break;
-      case "pressure":      handlePressure(msg.data); break;
+      case "direct_pressure":
+      case "pinch_pressure": handlePressure(msg.data); break;   // one mode only per app
       case "navigation":    handleNavigation(msg.data); break;
-      case "nav_direction": handleNavDirection(msg.data); break;
+      case "nav_direction": {                       // ~100 Hz stream — one action per swipe, never per frame
+        const swipe = swipeFromFrame(msg.data);
+        if (swipe) onSwipe(swipe);
+        break;
+      }
       case "button":        handleButton(msg.data); break;
       case "imu_acc":       handleImuAcc(msg.data); break;
       case "imu_gyro":      handleImuGyro(msg.data); break;
-      case "emg":           handleEmg(msg.data); break;
+      case SIGNAL_EMG:      handleEmg(msg.data); break;   // 'snc' — shown to users as EMG
       case "status":  handleStatus(msg.data); break;   // get_status response
       case "error":   handleError(msg.data); break;    // client_already_connected etc.
     }
@@ -565,19 +659,20 @@ Every generated app MUST render these three elements at all times:
 
 ### Continuous-state reset on every mode change
 
-Discrete signals (`gesture`, `nav_direction`, `button`) are stateless and
-need no reset.
+Discrete signals (`gesture`, `button`) are stateless and need no reset.
+`nav_direction` needs none either: `swipeFromFrame` re-arms itself from the
+streamed `'None'` frames.
 
 Continuous signals MUST reset to neutral on every mode change in either
 direction (Manual→Mudra and Mudra→Manual):
 
 | Signal | Reset value |
 |--------|-------------|
-| `pressure` | `{ value: 0, normalized: 0.0 }` |
+| `direct_pressure` / `pinch_pressure` | `{ value: 0, normalized: 0.0 }` |
 | `imu_acc`  | `[0, 0, 9.81]` (gravity at rest) |
 | `imu_gyro` | `[0, 0, 0]` |
 | `navigation` accumulated cursor | app-defined origin (e.g. canvas centre) |
-| `emg` rolling buffers | cleared (`[[], [], []]`) |
+| `snc` (EMG) rolling buffers | cleared (`[[], [], []]`) |
 
 Visual elements bound to these values MUST visibly snap to the reset
 state within 200 ms of the mode change.
@@ -656,7 +751,9 @@ side-effect ordering intact:
 
 ```javascript
 // ── State ─────────────────────────────────────────────────────────────────
-const SUBSCRIBED_SIGNALS = ["gesture", "pressure"];   // adapt per app
+const SUBSCRIBED_SIGNALS = ["gesture", "navigation"];   // adapt per app
+// Pressure apps use "direct_pressure" (default) or "pinch_pressure" — never both,
+// and never alongside "gesture". There is no bare "pressure" signal.
 let mode = "manual";
 let connectionState = "idle";
 let socket = null;
@@ -710,7 +807,7 @@ function stopStatusPoll() {
 // ── Continuous-state reset ───────────────────────────────────────────────
 function resetContinuousState() {
   // adapt per app
-  // pressure, imu, cursor, emg buffers → neutral
+  // pressure, imu, cursor, EMG buffers → neutral
 }
 
 // ── Mode change ──────────────────────────────────────────────────────────
@@ -785,9 +882,9 @@ document.getElementById("modeMudra").onclick  = () => setMode("mudra");
 
 Pick exactly ONE motion mode per app: **Pointer** (`navigation` + `button`)
 **XOR** **Direction** (`nav_direction`) **XOR** **IMU+Biometric**
-(`imu_acc` + `imu_gyro` + `emg`, always all three together). The Mode
+(`imu_acc` + `imu_gyro` + `snc`, always all three together). The Mode
 toggle does NOT relax this rule. Additional XOR rules: `gesture` and
-`pressure` are mutually exclusive — never combine them. `button`
+either pressure mode are mutually exclusive — never combine them. `button`
 
 ---
 
@@ -1003,7 +1100,7 @@ Each row:
 - **`action`** (required, string) — behavior in plain English ("Trigger sample", "Switch machine"). NOT the control name.
 - **`mudra`** (required, string) — human-readable Mudra trigger ("Tap", "Double Tap", "Swipe Left / Right", "Roll Left / Right", "Lift wrist"). The canonical signal name is in `mode` below.
 - **`manual`** (required, string) — keyboard / mouse fallback exactly as wired in this app ("Space", "← / →", "Z / X").
-- **`mode`** (required, string) — the canonical signal name driving this row. One of: `gesture`, `button`, `pressure`, `navigation`, `nav_direction`, `imu_acc`, `imu_gyro`, `emg`. Used by the Gem to filter rows to *subscribed* signals only.
+- **`mode`** (required, string) — the canonical signal name driving this row. One of: `gesture`, `button`, `direct_pressure`, `pinch_pressure`, `navigation`, `nav_direction`, `imu_acc`, `imu_gyro`, `snc` (write it as `mode: SIGNAL_EMG`). `pressure` and `emg` are not signal names. Used by the Gem to filter rows to *subscribed* signals only.
 
 ### App-aware filter — STRICT
 
@@ -1041,30 +1138,31 @@ Use this as the default behavior for intent-to-signal mapping.
 
 - `gesture`: tap, click, trigger, action, button press, drum, hit, select
 - `button`: hold, press and hold, drag, push-to-talk, sprint, charge
-- `pressure`: slide, volume, size, intensity, throttle, opacity, brush, zoom, analog
+- `direct_pressure` (default pressure mode): pressure, slide, volume, size, intensity, throttle, opacity, brush, zoom, analog
+- `pinch_pressure` (grab-and-hold only): pinch, squeeze, pinch and hold, tap then squeeze, grab and scale, pinch-to-zoom, hold to charge
 - `navigation`: move, up/down, left/right, steer, cursor, pan, scroll, direction, arrow
-- `nav_direction`: swipe, directional gesture, menu direction, card swipe, flick — directions: None, Right, Left, Up, Down, Roll Left, Roll Right (+ reverse variants)
-- `imu_acc + imu_gyro + emg` (single bundle — always subscribe to all three): tilt, orientation, angle, rotate, 3D, balance, level, muscle, EMG, biometric, fatigue, nerve
+- `nav_direction`: swipe, directional gesture, menu direction, card swipe, flick — directions: None, Right, Left, Up, Down, Roll Left, Roll Right (+ reverse variants). Streams at ~100 Hz; always debounce with `swipeFromFrame` (one action per swipe)
+- `imu_acc + imu_gyro + snc` (single bundle — always subscribe to all three; `snc` is the EMG signal): tilt, orientation, angle, rotate, 3D, balance, level, muscle, EMG, biometric, fatigue, nerve
 
 ### Bundling Rule
 
-`imu_acc`, `imu_gyro`, and `emg` are an inseparable bundle. If the user
+`imu_acc`, `imu_gyro`, and `snc` (EMG) are an inseparable bundle. If the user
 wants any one of them, subscribe to all three.
 
 ### Ambiguity Rules
 
-When concept could map to either `navigation` or the IMU+Biometric bundle (`imu_acc + imu_gyro + emg`), ask one clarifying question and recommend the better fit:
+When concept could map to either `navigation` or the IMU+Biometric bundle (`imu_acc + imu_gyro + snc`), ask one clarifying question and recommend the better fit:
 - use `navigation` (+`button`) for continuous directional movement/cursor/panning/drag
-- use the IMU+Biometric bundle (`imu_acc + imu_gyro + emg`) for orientation/tilt/rotation/biometrics
+- use the IMU+Biometric bundle (`imu_acc + imu_gyro + snc`) for orientation/tilt/rotation/biometrics
 
 When concept could use either `navigation` or `nav_direction`, pick based on control style:
 - use `navigation` (+`button`) for **continuous** pointer/cursor control (smooth deltas)
-- use `nav_direction` for **discrete** directional gestures (swipe-like, menu selection)
+- use `nav_direction` for one action per directional swipe (swipe-like, menu selection) — debounced with `swipeFromFrame`
 - these cannot be combined (same physical hand movement)
 
-When concept could use either `gesture` or `pressure`, pick based on control style:
+When concept could use either `gesture` or pressure, pick based on control style:
 - use `gesture` for **discrete** actions (tap, double-tap, twist)
-- use `pressure` for **analog** control (volume, brush size, throttle)
+- use `direct_pressure` for **analog** control (volume, brush size, throttle); `pinch_pressure` only for grab-and-hold
 - these cannot be combined — pick one interaction model per app
 
 ---
@@ -1633,7 +1731,7 @@ Below are all reference apps. When generating a new app, select the best-matchin
 
           <button id="getDocs" class="secondary">Get Docs</button>
 
-          <button id="togglePressureFeature" class="secondary">Pressure: enabled</button>
+          <button id="togglePressureFeature" class="secondary">Pressure: disabled</button>
 
         </div>
 
@@ -1765,6 +1863,8 @@ Below are all reference apps. When generating a new app, select the best-matchin
 
     const EMG_BUFFER_SIZE = 500;
 
+    const SIGNAL_EMG = 'snc'; // shown to users as EMG
+
 
 
     let controlMode = "pointer"; // "pointer" = navigation+button, "direction" = nav_direction, "imu" = imu_acc+imu_gyro
@@ -1773,7 +1873,7 @@ Below are all reference apps. When generating a new app, select the best-matchin
 
     let reconnectTimer;
 
-    let pressureFeatureEnabled = true;
+    let pressureFeatureEnabled = false;   // gesture by default; the toggle swaps to direct_pressure
 
     const pressureSamples = [];
 
@@ -1875,11 +1975,13 @@ Below are all reference apps. When generating a new app, select the best-matchin
 
       pressureFeatureEnabled = !pressureFeatureEnabled;
 
-      // Use subscribe/unsubscribe instead of enable/disable
-      send({
-        command: pressureFeatureEnabled ? "subscribe" : "unsubscribe",
-        signal: "pressure"
-      });
+      // Use subscribe/unsubscribe instead of enable/disable. gesture and pressure are mutually
+
+      // exclusive, so swap one for the other rather than adding pressure.
+
+      send({ command: "unsubscribe", signal: pressureFeatureEnabled ? "gesture" : "direct_pressure" });
+
+      send({ command: "subscribe", signal: pressureFeatureEnabled ? "direct_pressure" : "gesture" });
 
       document.getElementById("togglePressureFeature").textContent =
 
@@ -1918,6 +2020,8 @@ Below are all reference apps. When generating a new app, select the best-matchin
         send({ command: "unsubscribe", signal: "imu_acc" });
 
         send({ command: "unsubscribe", signal: "imu_gyro" });
+
+        send({ command: "unsubscribe", signal: SIGNAL_EMG });
 
         subscribeSignals();
 
@@ -1997,7 +2101,7 @@ Below are all reference apps. When generating a new app, select the best-matchin
 
         if (msg.type === "gesture") handleGesture(msg.data);
 
-        if (msg.type === "pressure") handlePressure(msg.data);
+        if (msg.type === "direct_pressure") handlePressure(msg.data);   // only if subscribed instead of gesture
 
         if (msg.type === "button") handleButton(msg.data);
 
@@ -2009,7 +2113,7 @@ Below are all reference apps. When generating a new app, select the best-matchin
 
         if (msg.type === "imu_gyro") handleImuGyro(msg.data);
 
-        if (msg.type === "emg") handleEmg(msg.data);
+        if (msg.type === SIGNAL_EMG) handleEmg(msg.data);
 
       };
 
@@ -2019,13 +2123,17 @@ Below are all reference apps. When generating a new app, select the best-matchin
 
     function getActiveSignals() {
 
-      const base = ["gesture", "pressure", "emg"];
+      // gesture XOR pressure: the Pressure toggle swaps gesture for direct_pressure (default mode)
+
+      const base = [pressureFeatureEnabled ? "direct_pressure" : "gesture"];
 
       if (controlMode === "pointer") return [...base, "navigation", "button"];
 
       if (controlMode === "direction") return [...base, "nav_direction"];
 
-      return [...base, "imu_acc", "imu_gyro"];
+      // EMG (snc) only exists inside the IMU+Biometric bundle
+
+      return [...base, "imu_acc", "imu_gyro", SIGNAL_EMG];
 
     }
 
@@ -2141,13 +2249,81 @@ Below are all reference apps. When generating a new app, select the best-matchin
 
 
 
+    // nav_direction streams ~100 Hz: 'None' at rest, a burst of one direction per swipe (~300 ms).
+
+    const SWIPE_LOCK_MS  = 400;  // after a swipe, ignore everything (return swing, flicker)
+
+    const SWIPE_REARM_MS = 150;  // 'None' must hold this long before the next swipe can fire
+
+    let swipeArmed = true, lockedUntil = 0, noneSince = null;
+
+
+
+    function swipeFromFrame(data) {
+
+      const dir = data.direction;
+
+      const now = data.timestamp ?? Date.now();   // server clock, unaffected by WebSocket batching
+
+      if (dir === 'None') {
+
+        noneSince ??= now;
+
+        if (!swipeArmed && now >= lockedUntil && now - noneSince >= SWIPE_REARM_MS) swipeArmed = true;
+
+        return null;
+
+      }
+
+      noneSince = null;
+
+      if (!swipeArmed || now < lockedUntil) return null;
+
+      swipeArmed = false;
+
+      lockedUntil = now + SWIPE_LOCK_MS;
+
+      return dir;  // fires exactly once per swipe
+
+    }
+
+
+
+    // Sim panel / keyboard: inject one swipe the way the band streams it — 300 ms of the
+
+    // direction, then 300 ms of 'None' (enough to pass SWIPE_LOCK_MS and re-arm swipeFromFrame).
+
+    function simSwipe(direction, emitFrame) {
+
+      const t0 = Date.now();
+
+      for (let i = 0; i < 60; i++) {
+
+        setTimeout(() => emitFrame({ direction: i < 30 ? direction : 'None', timestamp: t0 + i * 10 }), i * 10);
+
+      }
+
+    }
+
+
+
     function handleNavDirection(data = {}) {
 
-      state.navDirection = data.direction || "None";
+      const swipe = swipeFromFrame(data);   // one action per swipe, never per frame
 
-      ui.navDirectionValue.textContent = state.navDirection;
+      if (swipe) onSwipe(swipe);
 
-      if (state.navDirection !== "None") pulse(ui.navDirectionValue);
+    }
+
+
+
+    function onSwipe(direction) {
+
+      state.navDirection = direction;
+
+      ui.navDirectionValue.textContent = direction;
+
+      pulse(ui.navDirectionValue);
 
     }
 
@@ -2409,7 +2585,7 @@ Below are all reference apps. When generating a new app, select the best-matchin
 
           const dirMap = { ArrowLeft: "Left", ArrowRight: "Right", ArrowUp: "Up", ArrowDown: "Down" };
 
-          handleNavDirection({ direction: dirMap[event.key] || "None" });
+          if (dirMap[event.key] && !event.repeat) simSwipe(dirMap[event.key], handleNavDirection);   // a whole swipe: burst + 'None'
 
         } else {
 
@@ -2783,7 +2959,7 @@ const SIGNALS = ['navigation', 'gesture', 'button'];
 
 
 
-let ws, reconnectTimer, simTimer;
+let ws, reconnectTimer, simTimer, statusTimer;
 
 let wsOpen = false, deviceReady = false, simulating = true;
 
@@ -2811,6 +2987,14 @@ function connect() {
 
       SIGNALS.forEach(s => send({ command: 'subscribe', signal: s }));
 
+      // The server sends no unsolicited frames: ask for band state now, then every 2 s
+
+      send({ command: 'get_status' });
+
+      clearInterval(statusTimer);
+
+      statusTimer = setInterval(() => send({ command: 'get_status' }), 2000);
+
     };
 
     ws.onmessage = (e) => {
@@ -2819,9 +3003,13 @@ function connect() {
 
         const msg = JSON.parse(e.data);
 
-        if (msg.type === 'connection_status') {
+        if (msg.type === 'status') {
 
-          deviceReady = msg.data?.status === 'connected';
+          // get_status response — the band is connected only when it reports firmware + serial
+
+          const dev = msg.data?.device || {};
+
+          deviceReady = Boolean(dev.firmware && dev.serial_number);
 
           updateStatus(); return;
 
@@ -2834,6 +3022,8 @@ function connect() {
     };
 
     ws.onclose = () => {
+
+      clearInterval(statusTimer);
 
       wsOpen = false; deviceReady = false; updateStatus();
 
@@ -3549,11 +3739,11 @@ animate();
 
 const WS_URL = 'ws://127.0.0.1:8766';
 
-const SIGNALS = ['navigation', 'gesture', 'pressure'];
+const SIGNALS = ['navigation', 'gesture'];
 
 
 
-let ws, reconnectTimer, simTimer;
+let ws, reconnectTimer, simTimer, statusTimer;
 
 let wsOpen = false, deviceReady = false, simulating = true;
 
@@ -3581,6 +3771,14 @@ function connect() {
 
       SIGNALS.forEach(s => send({ command: 'subscribe', signal: s }));
 
+      // The server sends no unsolicited frames: ask for band state now, then every 2 s
+
+      send({ command: 'get_status' });
+
+      clearInterval(statusTimer);
+
+      statusTimer = setInterval(() => send({ command: 'get_status' }), 2000);
+
     };
 
     ws.onmessage = (e) => {
@@ -3589,9 +3787,13 @@ function connect() {
 
         const msg = JSON.parse(e.data);
 
-        if (msg.type === 'connection_status') {
+        if (msg.type === 'status') {
 
-          deviceReady = msg.data?.status === 'connected';
+          // get_status response — the band is connected only when it reports firmware + serial
+
+          const dev = msg.data?.device || {};
+
+          deviceReady = Boolean(dev.firmware && dev.serial_number);
 
           updateStatus(); return;
 
@@ -3604,6 +3806,8 @@ function connect() {
     };
 
     ws.onclose = () => {
+
+      clearInterval(statusTimer);
 
       wsOpen = false; deviceReady = false; updateStatus();
 
@@ -3660,12 +3864,6 @@ function startSim() {
     const dy = Math.round(1.5 + Math.sin(t * 0.2) * 1);
 
     emit('navigation', { delta_x: 0, delta_y: dy, timestamp: Date.now() });
-
-    /* pressure for scroll speed */
-
-    const n = Math.max(0, Math.min(1, 0.3 + 0.15 * Math.sin(t * 0.4) + (Math.random() - 0.5) * 0.05));
-
-    emit('pressure', { value: Math.round(n * 100), normalized: n, timestamp: Date.now() });
 
     /* occasional bookmark */
 
@@ -3789,7 +3987,7 @@ const sections = [
 
     paragraphs: [
 
-      'The Mudra Link application exposes a WebSocket server on localhost port 8766. Client applications connect and subscribe to specific signals they need: gesture, pressure, navigation, imu_acc, imu_gyro, emg, button'.
+      'The Mudra Link application exposes a WebSocket server on localhost port 8766. Client applications connect and subscribe to specific signals they need: gesture, pressure, navigation, imu_acc, imu_gyro, emg, button.',
 
       'Each signal is subscribed individually using the command format. Data arrives as typed JSON messages with the signal type and a data payload containing the relevant values and a timestamp.',
 
@@ -4139,13 +4337,17 @@ on('gesture', (d) => {
 
 
 
-on('pressure', (d) => {
+// Not a Mudra signal here: gesture and pressure are mutually exclusive, and this app is
+
+// gesture-driven. The [ ] keys still adjust the scroll speed locally.
+
+function setScrollSpeed(d) {
 
   scrollSpeedMult = Math.max(0, Math.min(1, d.normalized ?? d.value / 100));
 
   document.getElementById('speedFill').style.width = Math.round(scrollSpeedMult * 100) + '%';
 
-});
+}
 
 
 
@@ -4185,7 +4387,7 @@ document.addEventListener('keydown', (e) => {
 
     kbSpeed = Math.min(1, kbSpeed + 0.1);
 
-    emit('pressure', { value: Math.round(kbSpeed * 100), normalized: kbSpeed, timestamp: Date.now() });
+    setScrollSpeed({ value: Math.round(kbSpeed * 100), normalized: kbSpeed, timestamp: Date.now() });
 
   }
 
@@ -4193,7 +4395,7 @@ document.addEventListener('keydown', (e) => {
 
     kbSpeed = Math.max(0, kbSpeed - 0.1);
 
-    emit('pressure', { value: Math.round(kbSpeed * 100), normalized: kbSpeed, timestamp: Date.now() });
+    setScrollSpeed({ value: Math.round(kbSpeed * 100), normalized: kbSpeed, timestamp: Date.now() });
 
   }
 
@@ -4515,11 +4717,15 @@ connect();
 
 const WS_URL = 'ws://127.0.0.1:8766';
 
-const SIGNALS = ['imu_acc', 'imu_gyro', 'pressure', 'gesture'];
+const SIGNAL_EMG = 'snc'; // shown to users as EMG
+
+// IMU+Biometric bundle (imu_acc + imu_gyro + snc) is inseparable; gesture drives the actions.
+
+const SIGNALS = ['imu_acc', 'imu_gyro', SIGNAL_EMG, 'gesture'];
 
 
 
-let ws, reconnectTimer, simTimer;
+let ws, reconnectTimer, simTimer, statusTimer;
 
 let wsOpen = false, deviceReady = false, simulating = true;
 
@@ -4547,6 +4753,14 @@ function connect() {
 
       SIGNALS.forEach(s => send({ command: 'subscribe', signal: s }));
 
+      // The server sends no unsolicited frames: ask for band state now, then every 2 s
+
+      send({ command: 'get_status' });
+
+      clearInterval(statusTimer);
+
+      statusTimer = setInterval(() => send({ command: 'get_status' }), 2000);
+
     };
 
     ws.onmessage = (e) => {
@@ -4555,9 +4769,13 @@ function connect() {
 
         const msg = JSON.parse(e.data);
 
-        if (msg.type === 'connection_status') {
+        if (msg.type === 'status') {
 
-          deviceReady = msg.data?.status === 'connected';
+          // get_status response — the band is connected only when it reports firmware + serial
+
+          const dev = msg.data?.device || {};
+
+          deviceReady = Boolean(dev.firmware && dev.serial_number);
 
           updateStatus(); return;
 
@@ -4570,6 +4788,8 @@ function connect() {
     };
 
     ws.onclose = () => {
+
+      clearInterval(statusTimer);
 
       wsOpen = false; deviceReady = false; updateStatus();
 
@@ -4652,10 +4872,6 @@ function startSim() {
       frequency: 100, timestamp: Date.now()
 
     });
-
-    const n = Math.max(0, Math.min(1, 0.5 + 0.2 * Math.sin(t * 0.25)));
-
-    emit('pressure', { value: Math.round(n * 100), normalized: n, timestamp: Date.now() });
 
     if (Math.random() < 0.002) {
 
@@ -4823,7 +5039,11 @@ on('imu_gyro', (d) => {
 
 
 
-on('pressure', (d) => {
+// Not a Mudra signal here: gesture and pressure are mutually exclusive, and this app is
+
+// gesture-driven. The [ ] keys still adjust the zoom locally.
+
+function setZoom(d) {
 
   pressure = Math.max(0, Math.min(1, d.normalized ?? d.value / 100));
 
@@ -4833,7 +5053,7 @@ on('pressure', (d) => {
 
   scale = 0.5 + pressure * 1.5;
 
-});
+}
 
 
 
@@ -4933,7 +5153,7 @@ document.addEventListener('keydown', (e) => {
 
     pressure = Math.min(1, pressure + 0.08);
 
-    emit('pressure', { value: Math.round(pressure * 100), normalized: pressure, timestamp: Date.now() });
+    setZoom({ value: Math.round(pressure * 100), normalized: pressure, timestamp: Date.now() });
 
   }
 
@@ -4941,7 +5161,7 @@ document.addEventListener('keydown', (e) => {
 
     pressure = Math.max(0, pressure - 0.08);
 
-    emit('pressure', { value: Math.round(pressure * 100), normalized: pressure, timestamp: Date.now() });
+    setZoom({ value: Math.round(pressure * 100), normalized: pressure, timestamp: Date.now() });
 
   }
 
@@ -5109,7 +5329,7 @@ renderLoop();
 
     <a href="/gallery" class="btn" style="text-decoration:none;">&#8592; Gallery</a>
 
-    <button class="btn" id="simTap">Simulate Tap</button>
+    <button class="btn" id="simTap">New Color</button>
 
   </div>
 
@@ -5135,7 +5355,7 @@ renderLoop();
 
   </div>
 
-  <span class="hint">[ ] pressure &middot; Space tap &middot; D clear</span>
+  <span class="hint">[ ] pressure &middot; Space new color &middot; D clear</span>
 
 </div>
 
@@ -5151,11 +5371,15 @@ renderLoop();
 
 const WS_URL = 'ws://127.0.0.1:8766';
 
-const SIGNALS = ['pressure', 'gesture', 'emg'];
+// direct_pressure only (the default pressure mode — always-on brush pressure). gesture is
+
+// mutually exclusive with pressure, and EMG (snc) cannot be subscribed without imu_acc + imu_gyro.
+
+const SIGNALS = ['direct_pressure'];
 
 
 
-let ws, reconnectTimer, simTimer;
+let ws, reconnectTimer, simTimer, statusTimer;
 
 let wsOpen = false, deviceReady = false, simulating = true;
 
@@ -5183,6 +5407,14 @@ function connect() {
 
       SIGNALS.forEach(s => send({ command: 'subscribe', signal: s }));
 
+      // The server sends no unsolicited frames: ask for band state now, then every 2 s
+
+      send({ command: 'get_status' });
+
+      clearInterval(statusTimer);
+
+      statusTimer = setInterval(() => send({ command: 'get_status' }), 2000);
+
     };
 
     ws.onmessage = (e) => {
@@ -5191,9 +5423,13 @@ function connect() {
 
         const msg = JSON.parse(e.data);
 
-        if (msg.type === 'connection_status') {
+        if (msg.type === 'status') {
 
-          deviceReady = msg.data?.status === 'connected';
+          // get_status response — the band is connected only when it reports firmware + serial
+
+          const dev = msg.data?.device || {};
+
+          deviceReady = Boolean(dev.firmware && dev.serial_number);
 
           updateStatus(); return;
 
@@ -5206,6 +5442,8 @@ function connect() {
     };
 
     ws.onclose = () => {
+
+      clearInterval(statusTimer);
 
       wsOpen = false; deviceReady = false; updateStatus();
 
@@ -5233,16 +5471,6 @@ function connect() {
 
 
 
-function triggerGesture(type) {
-
-  if (wsOpen) send({ command: 'trigger_gesture', data: { type } });
-
-  else emit('gesture', { type, timestamp: Date.now() });
-
-}
-
-
-
 /* ── Simulation (when Link not reachable) ─────────────── */
 
 function startSim() {
@@ -5259,31 +5487,7 @@ function startSim() {
 
     const n = Math.max(0, Math.min(1, 0.3 + 0.25 * Math.sin(t * 0.7) + (Math.random() - 0.5) * 0.1));
 
-    emit('pressure', { value: Math.round(n * 100), normalized: n, timestamp: Date.now() });
-
-    emit('emg', {
-
-      values: [
-
-        0.3 * Math.sin(t * 1.3) + (Math.random() - 0.5) * 0.1,
-
-        0.2 * Math.cos(t * 1.7) + (Math.random() - 0.5) * 0.1,
-
-        0.15 * Math.sin(t * 2.1) + (Math.random() - 0.5) * 0.08
-
-      ],
-
-      frequency: 1000, timestamp: Date.now()
-
-    });
-
-    if (Math.random() < 0.004) {
-
-      const g = ['tap', 'double_tap', 'twist', 'double_twist'];
-
-      emit('gesture', { type: g[Math.floor(Math.random() * g.length)] + Math.random() * 0.3, timestamp: Date.now() });
-
-    }
+    emit('direct_pressure', { value: Math.round(n * 100), normalized: n, timestamp: Date.now() });
 
   }, 60);
 
@@ -5391,7 +5595,7 @@ canvas.addEventListener('touchmove', (e) => {
 
 /* ── Signal Handlers ───────────────────────────────────────── */
 
-on('pressure', (d) => {
+on('direct_pressure', (d) => {
 
   pressure = Math.max(0, Math.min(1, d.normalized ?? d.value / 100));
 
@@ -5403,21 +5607,13 @@ on('pressure', (d) => {
 
 
 
-on('emg', (d) => {
-
-  const vals = d.values || [0, 0, 0];
-
-  const energy = (Math.abs(vals[0]) + Math.abs(vals[1]) + Math.abs(vals[2])) / 3;
-
-  hue = Math.round((energy * 720) % 360);
-
-  swatch.style.background = `hsl(${hue}, 80%, 55%)`;
-
-});
 
 
+// Not a Mudra signal here: gesture and pressure are mutually exclusive, and this app is
 
-on('gesture', (d) => {
+// pressure-driven. Space / New Color and D / Clear still run these actions locally.
+
+function canvasAction(d) {
 
   const type = d.type || 'unknown';
 
@@ -5433,7 +5629,7 @@ on('gesture', (d) => {
 
   swatch.style.background = `hsl(${hue}, 80%, 55%)`;
 
-});
+}
 
 
 
@@ -5443,15 +5639,15 @@ let kbPressure = 0.3;
 
 document.addEventListener('keydown', (e) => {
 
-  if (e.code === 'Space') { e.preventDefault(); triggerGesture('tap'); }
+  if (e.code === 'Space') { e.preventDefault(); canvasAction({ type: 'tap' }); }
 
-  if (e.code === 'KeyD') triggerGesture('double_tap');
+  if (e.code === 'KeyD') canvasAction({ type: 'double_tap' });
 
   if (e.key === ']') {
 
     kbPressure = Math.min(1, kbPressure + 0.08);
 
-    emit('pressure', { value: Math.round(kbPressure * 100), normalized: kbPressure, timestamp: Date.now() });
+    emit('direct_pressure', { value: Math.round(kbPressure * 100), normalized: kbPressure, timestamp: Date.now() });
 
   }
 
@@ -5459,7 +5655,7 @@ document.addEventListener('keydown', (e) => {
 
     kbPressure = Math.max(0, kbPressure - 0.08);
 
-    emit('pressure', { value: Math.round(kbPressure * 100), normalized: kbPressure, timestamp: Date.now() });
+    emit('direct_pressure', { value: Math.round(kbPressure * 100), normalized: kbPressure, timestamp: Date.now() });
 
   }
 
@@ -5469,7 +5665,7 @@ document.addEventListener('keydown', (e) => {
 
 /* ── Buttons ───────────────────────────────────────────────── */
 
-document.getElementById('simTap').addEventListener('click', () => triggerGesture('tap'));
+document.getElementById('simTap').addEventListener('click', () => canvasAction({ type: 'tap' }));
 
 document.getElementById('clearBtn').addEventListener('click', () => {
 

@@ -10,10 +10,82 @@ Generate a complete, working single-file HTML 3D/XR app controlled by Mudra Band
 The output runs in any modern Chromium browser — no build step, no server, no headset required.
 
 **Mandatory feature:** Every generated app MUST include a
-Manual/Mudra **Mode toggle** as defined in `references/promt.md`
+Manual/Mudra **Mode toggle** as defined in `references/prompt.md`
 § Section 15 "Mode Toggle (Manual / Mudra) — Required". Manual is the
 default; Mudra opens a single WebSocket lazily and disables the
 simulator panel so signals come only from the band.
+
+**Hard rule — EMG is `snc` on the wire.** The signal users know as
+"EMG" has the wire name `snc` (SNC — Sensorized Neuromusculature
+Complex). Subscribe with `snc`; frames arrive as `type: "snc"`;
+`get_status` reports it under `subscriptions.snc`. All UI text says
+"EMG". **Never send `emg`** — it is not a signal name and the server
+rejects it. Generated code defines, once:
+
+```js
+const SIGNAL_EMG = 'snc'; // shown to users as EMG
+```
+
+and uses `SIGNAL_EMG` everywhere the wire name appears — subscribe
+commands, `msg.type` checks and `case` labels, subscription keys, and
+signal arrays. Never write a bare `'emg'` or `'snc'` string for it.
+
+**Required pattern — debounce `nav_direction` with `swipeFromFrame`.** `nav_direction` is
+**not** a discrete event. MudraLink streams it at ~100 Hz while subscribed:
+`direction` is `'None'` at rest, and one swipe is a ~300 ms burst of ~30
+frames carrying the same direction. Acting on every non-`'None'` frame fires
+~30 actions per swipe. Every app that subscribes to `nav_direction` includes
+this function unchanged and routes **every** frame through it — one action per
+swipe, never per frame:
+
+```js
+// nav_direction streams ~100 Hz: 'None' at rest, a burst of one direction per swipe (~300 ms).
+const SWIPE_LOCK_MS  = 400;  // after a swipe, ignore everything (return swing, flicker)
+const SWIPE_REARM_MS = 150;  // 'None' must hold this long before the next swipe can fire
+let swipeArmed = true, lockedUntil = 0, noneSince = null;
+
+function swipeFromFrame(data) {
+  const dir = data.direction;
+  const now = data.timestamp ?? Date.now();   // server clock, unaffected by WebSocket batching
+  if (dir === 'None') {
+    noneSince ??= now;
+    if (!swipeArmed && now >= lockedUntil && now - noneSince >= SWIPE_REARM_MS) swipeArmed = true;
+    return null;
+  }
+  noneSince = null;
+  if (!swipeArmed || now < lockedUntil) return null;
+  swipeArmed = false;
+  lockedUntil = now + SWIPE_LOCK_MS;
+  return dir;  // fires exactly once per swipe
+}
+
+// one action per swipe, never per frame
+mudra.on('nav_direction', (data) => {
+  const swipe = swipeFromFrame(data);       // null for every frame but the first of a swipe
+  if (swipe) onSwipe(swipe);                // 'Right' | 'Left' | 'Up' | 'Down' | 'Roll Left' | 'Roll Right'
+});
+```
+
+Sim-panel buttons and keyboard fallbacks either call `onSwipe(direction)`
+directly (one click is one swipe) or, when they must use the same path as
+real frames, inject a **whole** swipe — the direction burst and the trailing
+`'None'` frames — because `swipeFromFrame` re-arms only after `'None'` has
+held for 150 ms. A single synthetic frame fires once and then locks forever:
+
+```js
+// Sim panel / keyboard: inject one swipe the way the band streams it — 300 ms of the
+// direction, then 300 ms of 'None' (enough to pass SWIPE_LOCK_MS and re-arm swipeFromFrame).
+function simSwipe(direction, emitFrame) {
+  const t0 = Date.now();
+  for (let i = 0; i < 60; i++) {
+    setTimeout(() => emitFrame({ direction: i < 30 ? direction : 'None', timestamp: t0 + i * 10 }), i * 10);
+  }
+}
+```
+
+Mocks stream `nav_direction` the same way (`'None'` at rest, a ~300 ms burst
+per swipe). `validate.mjs` fails any example that subscribes to
+`nav_direction` without `swipeFromFrame`.
 
 **Mandatory feature:** Connection state MUST reflect the
 **band**, not the WebSocket. The Link service accepts socket
@@ -21,7 +93,7 @@ connections even when no band is paired, so flipping to "Connected" on
 `ws.onopen` is a lie. Every generated app MUST send
 `{command:"get_status"}` on open and poll it every 2 s while in Mudra
 mode, and only show "Connected" when the response has
-`data.device.state === "connected"`. See `references/promt.md`
+`data.device.state === "connected"`. See `references/prompt.md`
 § "Disconnect detection — band state via `get_status` polling (mandatory)".
 
 **No disconnect overlay:** Do **not** render a "Band disconnected"
@@ -56,7 +128,7 @@ a headset, depth, stereo, or spatial hand tracking.
 
 ### 1. Read build rules
 
-Read the complete `references/promt.md` from the skill base directory.
+Read the complete `references/prompt.md` from the skill base directory.
 That file is the source of truth for signal protocol, dependency pins, MudraClient
 implementation, simulator panel, keyboard shortcuts, pre-write checklist, and binding patterns.
 Follow every rule in it.
@@ -72,20 +144,20 @@ If neither tag is present, infer them from the prompt language (Step 3).
 ### 3. Infer Mudra signals
 
 Map the user's intent to the required Mudra signals using the Signal Inference Reference
-in `references/promt.md`. Enforce all grouping rules (Section 8 of promt.md):
+in `references/prompt.md`. Enforce all grouping rules (Section 8 of prompt.md):
 
 - Discrete actions → `gesture` OR `button` (never both gesture+pressure)
 - Analog control → `direct_pressure` (Finger pressure 0–100, normalized 0–1; new continuous ungated stream; default) OR `pinch_pressure` (Finger pressure 0–100, normalized 0–1; original tap-to-release filtered stream) OR `button` (never both gesture+pressure). `direct_pressure` Requires firmware 6.0.12.11 and above.
 - Hand orientation / aiming / 1:1 rotation → `imu_quaternion` (standalone — no motion mode required). Requires firmware 6.0.12.11 and above.
 - Continuous directional movement → `navigation` + `button` (Pointer mode)
-- Discrete directional swipes → `nav_direction` (Direction mode)
-- Shake / acceleration / biometrics → `imu_acc` + `imu_gyro` + `emg` (always all three together — IMU+Biometric bundle)
+- Directional swipes → `nav_direction` (Direction mode — a ~100 Hz stream; one action per swipe via `swipeFromFrame`)
+- Shake / acceleration / biometrics → `imu_acc` + `imu_gyro` + `snc` (EMG) (always all three together — IMU+Biometric bundle)
 
 **Critical grouping rules:**
 1. `gesture` and pressure are mutually exclusive — pick one.
 2. `navigation` and `nav_direction` are mutually exclusive — pick one.
-3. The IMU+Biometric bundle (`imu_acc` + `imu_gyro` + `emg`) cannot combine with `navigation` or `nav_direction`.
-4. `imu_acc`, `imu_gyro`, and `emg` are always subscribed together — using any one requires all three.
+3. The IMU+Biometric bundle (`imu_acc` + `imu_gyro` + `snc`) cannot combine with `navigation` or `nav_direction`.
+4. `imu_acc`, `imu_gyro`, and `snc` are always subscribed together — using any one requires all three.
 4a. **Pressure: pick exactly one; there is no bare `pressure` signal.**
    Both are Finger pressure 0–100, normalized 0–1.
    `direct_pressure` is the **new** continuous ungated stream —
@@ -126,7 +198,7 @@ Default to `direction` if there is motion-language in the prompt but no clear wi
 ### 5. Select seed template
 
 **If `templateOverride` is present**: use the named template directly.
-Resolve the id against the selection table in Section 12 of `references/promt.md`.
+Resolve the id against the selection table in Section 12 of `references/prompt.md`.
 If the id does not match any row, reject with:
 ```
 Unknown template id: "<id>". Valid ids: 0_basic, 1_ui, 2_hands, 3_depth, 4_stereo,
@@ -183,7 +255,7 @@ remind them that the skill is locked to the XR Blocks default room.
 ### 6. Adapt the template with Mudra bindings
 
 Starting from the seed template HTML:
-1. Add the `MudraClient` class (Section 4 of promt.md, with the Section 15
+1. Add the `MudraClient` class (Section 4 of prompt.md, with the Section 15
    extensions: no auto-connect; `setMode()`-driven; passive mock; 2 s
    `get_status` poll in Mudra mode) verbatim inside the `<script type="module">`.
 2. Instantiate `mudra` at module scope. Do NOT auto-connect — Manual is the default.
@@ -194,7 +266,7 @@ Starting from the seed template HTML:
    XR Blocks renders its default room — this is the only allowed environment.
 5. Call `mudra.subscribe('<signal>')` for every required signal inside `init()`.
 6. Wire `mudra.on('<signal>', handler)` for each subscribed signal using the binding
-   patterns from Section 11 of promt.md.
+   patterns from Section 11 of prompt.md.
 7. Add the **Mode toggle** `<div id="mode-toggle">` (Section 15) with
    **Manual** + **Mudra** buttons. Manual is the default. Wire both
    buttons to atomically switch via `mudra.setMode(...)`.
@@ -234,7 +306,7 @@ Starting from the seed template HTML:
 
 ### 7. Run the pre-write checklist
 
-Verify all 10 items from Section 10 of promt.md before writing.
+Verify all 10 items from Section 10 of prompt.md before writing.
 If any item fails: regenerate once and re-check.
 If the second attempt also fails: surface the failing items to the user; do not write.
 
@@ -256,14 +328,15 @@ Print the absolute path to the written file and a one-line summary:
 - WebSocket endpoint: `ws://127.0.0.1:8766`
 - Always use `MudraClient` — never raw `new WebSocket(...)`
 - Subscribe one signal per command: `{ command: 'subscribe', signal: '<name>' }`
-- Motion modes are mutually exclusive: Pointer (`navigation`+`button`) / Direction (`nav_direction`) / IMU+Biometric (`imu_acc`+`imu_gyro`+`emg`)
-- IMU+Biometric bundle: `imu_acc`, `imu_gyro`, `emg` always subscribed together — never partially
+- Motion modes are mutually exclusive: Pointer (`navigation`+`button`) / Direction (`nav_direction`) / IMU+Biometric (`imu_acc`+`imu_gyro`+`snc`)
+- IMU+Biometric bundle: `imu_acc`, `imu_gyro`, `snc` always subscribed together — never partially
+- EMG wire name is `snc`: subscribe with `SIGNAL_EMG` (`const SIGNAL_EMG = 'snc'; // shown to users as EMG`), match `msg.type === SIGNAL_EMG`, never send `emg`
 - Hand Orientation (`imu_quaternion`) is **outside** the motion-mode XOR — standalone, combines with anything including `navigation` / `nav_direction`. Requires firmware 6.0.12.11 and above. `data.values` is a list of `[w, x, y, z]` samples; read `values.at(-1)`, and build with `new THREE.Quaternion(x, y, z, w)`
 - Pressure: pick exactly one. Both are Finger pressure 0–100, normalized 0–1. `direct_pressure` is the **new** continuous ungated stream (default). Requires firmware 6.0.12.11 and above. `pinch_pressure` is the **original** tap-to-release filtered stream and works on older firmware. There is no bare `pressure` signal.
 - `gesture` and pressure are mutually exclusive — never combine them
 - Free-combining signals (one or the other, not both): `gesture` OR one pressure mode, plus `button`; `imu_quaternion` combines with all of them
-- **Navigation sensitivity is gentle by default**: sim button + keyboard `I`/`J`/`K`/`L` emit `±3` per event; cursor multiplier on inbound `delta_x`/`delta_y` is `0.002`. Raise only when the prompt explicitly asks for fast/snappy movement. See Section 6 + Section 11 of `references/promt.md`.
-- **Reserved for XR Blocks desktop simulator** — Mudra never claims these: `W`/`A`/`S`/`D` and arrow keys (camera walk), `Q`/`E` (roll/vertical), `R` (reset), right-click drag (orbit), mouse wheel (zoom). Mudra navigation uses `I`/`J`/`K`/`L`; Mudra IMU uses `U`/`O`/`M`/`N`. See Section 6 of `references/promt.md`.
+- **Navigation sensitivity is gentle by default**: sim button + keyboard `I`/`J`/`K`/`L` emit `±3` per event; cursor multiplier on inbound `delta_x`/`delta_y` is `0.002`. Raise only when the prompt explicitly asks for fast/snappy movement. See Section 6 + Section 11 of `references/prompt.md`.
+- **Reserved for XR Blocks desktop simulator** — Mudra never claims these: `W`/`A`/`S`/`D` and arrow keys (camera walk), `Q`/`E` (roll/vertical), `R` (reset), right-click drag (orbit), mouse wheel (zoom). Mudra navigation uses `I`/`J`/`K`/`L`; Mudra IMU uses `U`/`O`/`M`/`N`. See Section 6 of `references/prompt.md`.
 - Keyboard handlers: `{ capture: true }` + `stopPropagation()` on Mudra-claimed keys
 - Import map: exact pinned versions only — no `@latest`
 - Output: one `.html` file in `preview/`, zero external local references

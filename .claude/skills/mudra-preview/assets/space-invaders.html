@@ -165,7 +165,7 @@
     <canvas id="gameCanvas" width="800" height="600"></canvas>
     <div id="instructions">
         <p><strong>KEYBOARD:</strong> Arrow keys / A D - Move | SPACE - Shoot | S - Shield | P - Pause | 1-4 - Power level</p>
-        <p><strong>MUDRA:</strong> Hand tilt - Move | Tap gesture - Shoot | Pressure - Power control</p>
+        <p><strong>MUDRA:</strong> Hand tilt - Move | Tap gesture - Shoot | Keys 1-4 - Power</p>
     </div>
 
     <!-- Mudra Telemetry HUD -->
@@ -374,8 +374,6 @@
 
                     if (msg.type === "gesture") handleMudraGesture(msg.data);
                     if (msg.type === "navigation") handleMudraNavigation(msg.data);
-                    if (msg.type === "pressure") handleMudraPressure(msg.data);
-                    if (msg.type === "battery") handleMudraBattery(msg.data);
                 };
 
                 mudra.ws.onerror = () => {
@@ -396,9 +394,10 @@
         }
 
         function subscribeSignals() {
-            // Pointer mode: navigation for continuous movement + gesture/pressure freely combine
+            // Pointer mode: navigation for continuous movement + gesture. No pressure signal —
+            // gesture and pressure are mutually exclusive, so shot power comes from keys 1-4.
             // (no nav_direction, no imu — signal-safe)
-            const signals = ["gesture", "navigation", "pressure", "battery"];
+            const signals = ["gesture", "navigation"];
             signals.forEach(signal => sendMudra({ command: "subscribe", signal }));
         }
 
@@ -440,17 +439,6 @@
             // Accumulate deltas — consumed each frame in player.update()
             mudra.deltaX += dx * 3;
             hud.direction.textContent = `dx:${dx.toFixed(1)}`;
-        }
-
-        function handleMudraPressure(data = {}) {
-            const normalized = clamp01(Number(data.normalized ?? 0));
-            pressureSamples.push(normalized);
-            if (pressureSamples.length > PRESSURE_WINDOW) pressureSamples.shift();
-            mudra.smoothPressure = pressureSamples.reduce((s, v) => s + v, 0) / pressureSamples.length;
-            mudra.pressure = normalized;
-
-            hud.pressure.textContent = `${Math.round(mudra.smoothPressure * 100)}%`;
-            hud.pressureBar.style.width = `${Math.round(mudra.smoothPressure * 100)}%`;
         }
 
         function handleMudraBattery(data = {}) {
@@ -938,7 +926,7 @@
                 'Move: Arrow Keys / A D / Mudra Hand Tilt',
                 'Shoot: SPACE / Mudra Tap',
                 'Shield: S / Mudra Double-Tap',
-                'Pressure controls shot power!',
+                'Keys 1-4 set shot power!',
                 `Starting in ${Math.ceil(gameState.introTimer / 60)}...`
             ];
 
@@ -1025,10 +1013,10 @@
                     if (shootCooldown > 0) shootCooldown--;
 
                     // Determine power: Mudra pressure or keyboard power
-                    const pressure = mudra.connected ? mudra.smoothPressure : player.keyboardPower;
+                    const pressure = player.keyboardPower;
 
-                    // Shooting: keyboard space, mudra tap gesture, or high pressure
-                    if ((keys[' '] || mudraShoot || (mudra.connected && mudra.pressure > 0.3)) && shootCooldown === 0) {
+                    // Shooting: keyboard space or mudra tap gesture
+                    if ((keys[' '] || mudraShoot) && shootCooldown === 0) {
                         player.heat = Math.min(100, player.heat + pressure * 20);
                         bullets.push(new Bullet(player.x + player.width / 2, player.y, pressure));
                         const freq = pressure > 0.75 ? 550 : pressure > 0.5 ? 440 : pressure > 0.25 ? 330 : 220;
@@ -1081,7 +1069,7 @@
                     for (let enemy of enemies) enemy.draw();
                 }
 
-                powerBar.draw(mudra.connected ? mudra.smoothPressure : player.keyboardPower);
+                powerBar.draw(player.keyboardPower);
                 drawHUD();
 
                 if (gameState.paused) drawPaused();

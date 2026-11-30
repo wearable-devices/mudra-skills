@@ -626,20 +626,15 @@
         <span class="sig-pkts" id="pkts-gesture">0</span>
         <div class="toggle-switch on" data-sub="gesture"></div>
       </div>
-      <div class="toggle-row" data-signal="pressure">
+      <div class="toggle-row" data-signal="direct_pressure">
         <span class="sig-name">pressure</span>
-        <span class="sig-pkts" id="pkts-pressure">0</span>
-        <div class="toggle-switch on" data-sub="pressure"></div>
+        <span class="sig-pkts" id="pkts-direct_pressure">0</span>
+        <div class="toggle-switch" data-sub="direct_pressure"></div>
       </div>
-      <div class="toggle-row" data-signal="emg">
+      <div class="toggle-row" data-signal="snc">
         <span class="sig-name">emg</span>
-        <span class="sig-pkts" id="pkts-emg">0</span>
-        <div class="toggle-switch on" data-sub="emg"></div>
-      </div>
-      <div class="toggle-row" data-signal="battery">
-        <span class="sig-name">battery</span>
-        <span class="sig-pkts" id="pkts-battery">0</span>
-        <div class="toggle-switch on" data-sub="battery"></div>
+        <span class="sig-pkts" id="pkts-snc">0</span>
+        <div class="toggle-switch" data-sub="snc"></div>
       </div>
 
       <div class="sub-group-label">Pointer Mode</div>
@@ -739,6 +734,7 @@
 // ═══════════════════════════════════════════════════════════════
 //  Mudra Device Monitor — Full Signal Dashboard
 // ═══════════════════════════════════════════════════════════════
+const SIGNAL_EMG = 'snc'; // shown to users as EMG
 
 const WS_URL = "ws://127.0.0.1:8766";
 const MAX_LOG = 200;
@@ -754,9 +750,11 @@ let logFilter = "all";
 const pressureSamples = [];
 
 // Subscription tracking
-const activeSubs = new Set(["gesture", "pressure", "emg", "battery", "navigation", "button"]);
+// Default subscriptions = navigation + button + gesture. direct_pressure is mutually exclusive
+// with gesture, and EMG (SIGNAL_EMG) belongs to the IMU bundle — toggle them on manually.
+const activeSubs = new Set(["gesture", "navigation", "button"]);
 const packetCounts = {};
-const ALL_SIGNALS = ["gesture", "pressure", "emg", "battery", "navigation", "button", "nav_direction", "imu_acc", "imu_gyro"];
+const ALL_SIGNALS = ["gesture", "direct_pressure", SIGNAL_EMG, "navigation", "button", "nav_direction", "imu_acc", "imu_gyro"];
 const MOTION_CONFLICTS = {
   navigation: ["nav_direction", "imu_acc", "imu_gyro"],
   button:     ["nav_direction", "imu_acc", "imu_gyro"],
@@ -771,6 +769,7 @@ const state = {
   button: { state: "released", pressCount: 0, lastPressTime: 0, lastHoldDuration: 0 },
   nav: { x: 0, y: 0 },
   navDirection: "None",
+  swipes: 0,
   imuAcc: [0, 0, 9.81],
   imuGyro: [0, 0, 0],
   emg: [0, 0, 0],
@@ -957,7 +956,7 @@ function switchMode(mode) {
   });
 
   // Also re-subscribe universal ones
-  ["gesture", "pressure", "emg", "battery"].forEach(s => {
+  ["gesture", "direct_pressure", SIGNAL_EMG].forEach(s => {
     if (activeSubs.has(s)) send({ command: "subscribe", signal: s });
   });
 
@@ -989,23 +988,22 @@ function routeMessage(msg) {
   packetCounts[t] = (packetCounts[t] || 0) + 1;
 
   if (t === "gesture") onGesture(d);
-  else if (t === "pressure") onPressure(d);
+  else if (t === "direct_pressure") onPressure(d);
   else if (t === "button") onButton(d);
   else if (t === "navigation") onNavigation(d);
   else if (t === "nav_direction") onNavDirection(d);
   else if (t === "imu_acc") onImuAcc(d);
   else if (t === "imu_gyro") onImuGyro(d);
-  else if (t === "emg") onEmg(d);
-  else if (t === "battery") onBattery(d);
+  else if (t === SIGNAL_EMG) onEmg(d);
 
   addLog(categorize(t), t, d);
 }
 
 function categorize(t) {
   if (t === "gesture") return "gesture";
-  if (t === "pressure") return "pressure";
+  if (t === "direct_pressure") return "pressure";
   if (t === "imu_acc" || t === "imu_gyro") return "imu";
-  if (t === "emg") return "emg";
+  if (t === SIGNAL_EMG) return "emg";
   if (t === "navigation" || t === "nav_direction" || t === "button") return "nav";
   return "other";
 }
@@ -1082,14 +1080,49 @@ function onNavigation(d) {
   updateMotionDot();
 }
 
+// nav_direction streams ~100 Hz: 'None' at rest, a burst of one direction per swipe (~300 ms).
+const SWIPE_LOCK_MS  = 400;  // after a swipe, ignore everything (return swing, flicker)
+const SWIPE_REARM_MS = 150;  // 'None' must hold this long before the next swipe can fire
+let swipeArmed = true, lockedUntil = 0, noneSince = null;
+
+function swipeFromFrame(data) {
+  const dir = data.direction;
+  const now = data.timestamp ?? Date.now();   // server clock, unaffected by WebSocket batching
+  if (dir === 'None') {
+    noneSince ??= now;
+    if (!swipeArmed && now >= lockedUntil && now - noneSince >= SWIPE_REARM_MS) swipeArmed = true;
+    return null;
+  }
+  noneSince = null;
+  if (!swipeArmed || now < lockedUntil) return null;
+  swipeArmed = false;
+  lockedUntil = now + SWIPE_LOCK_MS;
+  return dir;  // fires exactly once per swipe
+}
+
+// Sim panel / keyboard: inject one swipe the way the band streams it — 300 ms of the
+// direction, then 300 ms of 'None' (enough to pass SWIPE_LOCK_MS and re-arm swipeFromFrame).
+function simSwipe(direction, emitFrame) {
+  const t0 = Date.now();
+  for (let i = 0; i < 60; i++) {
+    setTimeout(() => emitFrame({ direction: i < 30 ? direction : 'None', timestamp: t0 + i * 10 }), i * 10);
+  }
+}
+
 function onNavDirection(d) {
+  // the arrow grid shows the live stream: 'None' at rest, a ~300 ms burst per swipe
   state.navDirection = d.direction || "None";
   ui.navdirCenter.textContent = state.navDirection;
-  ui.navdirLabel.textContent = state.navDirection;
-
   document.querySelectorAll(".navdir-cell[data-dir]").forEach(c => {
     c.classList.toggle("active", c.dataset.dir === state.navDirection);
   });
+  const swipe = swipeFromFrame(d);   // one action per swipe, never per frame
+  if (swipe) onSwipe(swipe);
+}
+
+function onSwipe(direction) {
+  state.swipes++;
+  ui.navdirLabel.textContent = `${direction} · swipe #${state.swipes}`;
 }
 
 function onImuAcc(d) {
@@ -1123,12 +1156,16 @@ function onImuGyro(d) {
 }
 
 function onEmg(d) {
+  // values is [[ch1_samples], [ch2_samples], [ch3_samples]] — one list per
+  // channel, ~18 samples each. Keep every sample; a flat [n1, n2, n3] (mock)
+  // still works.
   const v = Array.isArray(d.values) ? d.values : [0, 0, 0];
-  state.emg = [Number(v[0]||0), Number(v[1]||0), Number(v[2]||0)];
-
-  pushRing(sncHistory.ch0, state.emg[0]);
-  pushRing(sncHistory.ch1, state.emg[1]);
-  pushRing(sncHistory.ch2, state.emg[2]);
+  const chans = [0, 1, 2].map(i => Array.isArray(v[i]) ? v[i].map(Number) : [Number(v[i] || 0)]);
+  const rings = [sncHistory.ch0, sncHistory.ch1, sncHistory.ch2];
+  for (let i = 0; i < 3; i++) {
+    for (const sample of chans[i]) pushRing(rings[i], sample || 0);
+  }
+  state.emg = chans.map(c => c[c.length - 1] || 0);
 
   ui.sncUlnar.textContent = state.emg[0].toFixed(3);
   ui.sncMedian.textContent = state.emg[1].toFixed(3);
@@ -1377,7 +1414,7 @@ document.addEventListener("keydown", (e) => {
       if (e.key === "ArrowDown") onNavigation({ delta_x: 0, delta_y: step });
     } else if (controlMode === "direction") {
       const map = { ArrowLeft: "Left", ArrowRight: "Right", ArrowUp: "Up", ArrowDown: "Down" };
-      onNavDirection({ direction: map[e.key] || "None" });
+      if (map[e.key] && !e.repeat) simSwipe(map[e.key], onNavDirection);   // a whole swipe: burst + 'None'
     } else {
       const ax = state.imuAcc[0] + (e.key === "ArrowRight" ? 0.5 : e.key === "ArrowLeft" ? -0.5 : 0);
       const ay = state.imuAcc[1] + (e.key === "ArrowDown" ? 0.5 : e.key === "ArrowUp" ? -0.5 : 0);

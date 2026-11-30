@@ -137,9 +137,9 @@
 <script>
 /* ── Mudra Protocol Connection (v2) ────────────────────────── */
 const WS_URL = 'ws://127.0.0.1:8766';
-const SIGNALS = ['gesture', 'navigation', 'pressure'];
+const SIGNALS = ['gesture', 'navigation'];
 
-let ws, reconnectTimer, simTimer;
+let ws, reconnectTimer, simTimer, statusTimer;
 let wsOpen = false, deviceReady = false, simulating = true;
 const bus = {};
 
@@ -153,18 +153,25 @@ function connect() {
     ws.onopen = () => {
       wsOpen = true; stopSim(); updateStatus();
       SIGNALS.forEach(s => send({ command: 'subscribe', signal: s }));
+      // The server sends no unsolicited frames: ask for band state now, then every 2 s
+      send({ command: 'get_status' });
+      clearInterval(statusTimer);
+      statusTimer = setInterval(() => send({ command: 'get_status' }), 2000);
     };
     ws.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data);
-        if (msg.type === 'connection_status') {
-          deviceReady = msg.data?.status === 'connected';
+        if (msg.type === 'status') {
+          // get_status response — the band is connected only when it reports firmware + serial
+          const dev = msg.data?.device || {};
+          deviceReady = Boolean(dev.firmware && dev.serial_number);
           updateStatus(); return;
         }
         emit(msg.type, msg.data);
       } catch {}
     };
     ws.onclose = () => {
+      clearInterval(statusTimer);
       wsOpen = false; deviceReady = false; updateStatus();
       startSim();
       clearTimeout(reconnectTimer);
@@ -190,9 +197,6 @@ function startSim() {
   let t = 0, autoSlideTimer = 0;
   simTimer = setInterval(() => {
     t += 0.05;
-    // Simulate pressure
-    const n = Math.max(0, Math.min(1, 0.3 + 0.25 * Math.sin(t * 0.5) + (Math.random() - 0.5) * 0.08));
-    emit('pressure', { value: Math.round(n * 100), normalized: n, timestamp: Date.now() });
     // Simulate navigation (move laser in circles when laser mode active)
     if (laserMode) {
       emit('navigation', { delta_x: Math.cos(t * 1.2) * 3, delta_y: Math.sin(t * 1.2) * 3, timestamp: Date.now() });
@@ -281,7 +285,9 @@ on('navigation', (d) => {
   laserEl.style.top = laserY + '%';
 });
 
-on('pressure', (d) => {
+// Not a Mudra signal here: gesture and pressure are mutually exclusive, and this app is
+// gesture-driven. The [ ] keys still adjust the laser size locally.
+function setLaserSize(d) {
   pressure = Math.max(0, Math.min(1, d.normalized ?? d.value / 100));
   pressVal.textContent = Math.round(pressure * 100) + '%';
   pressFill.style.width = Math.round(pressure * 100) + '%';
@@ -289,7 +295,7 @@ on('pressure', (d) => {
   const size = 8 + pressure * 24;
   laserEl.style.width = size + 'px';
   laserEl.style.height = size + 'px';
-});
+}
 
 /* ── Keyboard Fallback ─────────────────────────────────────── */
 let kbPressure = 0.3;
@@ -302,11 +308,11 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.key === ']') {
     kbPressure = Math.min(1, kbPressure + 0.08);
-    emit('pressure', { value: Math.round(kbPressure * 100), normalized: kbPressure, timestamp: Date.now() });
+    setLaserSize({ value: Math.round(kbPressure * 100), normalized: kbPressure, timestamp: Date.now() });
   }
   if (e.key === '[') {
     kbPressure = Math.max(0, kbPressure - 0.08);
-    emit('pressure', { value: Math.round(kbPressure * 100), normalized: kbPressure, timestamp: Date.now() });
+    setLaserSize({ value: Math.round(kbPressure * 100), normalized: kbPressure, timestamp: Date.now() });
   }
 });
 

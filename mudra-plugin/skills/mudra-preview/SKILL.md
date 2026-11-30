@@ -24,6 +24,78 @@ no banner, no modal.
 **"Created by Mudra"** — never "Created with Mudra Studio" or any
 other variant.
 
+**Hard rule — EMG is `snc` on the wire.** The signal users know as
+"EMG" has the wire name `snc` (SNC — Sensorized Neuromusculature
+Complex). Subscribe with `snc`; frames arrive as `type: "snc"`;
+`get_status` reports it under `subscriptions.snc`. All UI text says
+"EMG". **Never send `emg`** — it is not a signal name and the server
+rejects it. Generated code defines, once:
+
+```js
+const SIGNAL_EMG = 'snc'; // shown to users as EMG
+```
+
+and uses `SIGNAL_EMG` everywhere the wire name appears — subscribe
+commands, `msg.type` checks and `case` labels, subscription keys, and
+signal arrays. Never write a bare `'emg'` or `'snc'` string for it.
+
+**Required pattern — debounce `nav_direction` with `swipeFromFrame`.** `nav_direction` is
+**not** a discrete event. MudraLink streams it at ~100 Hz while subscribed:
+`direction` is `'None'` at rest, and one swipe is a ~300 ms burst of ~30
+frames carrying the same direction. Acting on every non-`'None'` frame fires
+~30 actions per swipe. Every app that subscribes to `nav_direction` includes
+this function unchanged and routes **every** frame through it — one action per
+swipe, never per frame:
+
+```js
+// nav_direction streams ~100 Hz: 'None' at rest, a burst of one direction per swipe (~300 ms).
+const SWIPE_LOCK_MS  = 400;  // after a swipe, ignore everything (return swing, flicker)
+const SWIPE_REARM_MS = 150;  // 'None' must hold this long before the next swipe can fire
+let swipeArmed = true, lockedUntil = 0, noneSince = null;
+
+function swipeFromFrame(data) {
+  const dir = data.direction;
+  const now = data.timestamp ?? Date.now();   // server clock, unaffected by WebSocket batching
+  if (dir === 'None') {
+    noneSince ??= now;
+    if (!swipeArmed && now >= lockedUntil && now - noneSince >= SWIPE_REARM_MS) swipeArmed = true;
+    return null;
+  }
+  noneSince = null;
+  if (!swipeArmed || now < lockedUntil) return null;
+  swipeArmed = false;
+  lockedUntil = now + SWIPE_LOCK_MS;
+  return dir;  // fires exactly once per swipe
+}
+
+// in ws.onmessage — one action per swipe, never per frame
+if (msg.type === 'nav_direction') {
+  const swipe = swipeFromFrame(msg.data);   // null for every frame but the first of a swipe
+  if (swipe) onSwipe(swipe);                // 'Right' | 'Left' | 'Up' | 'Down' | 'Roll Left' | 'Roll Right'
+}
+```
+
+Sim-panel buttons and keyboard fallbacks either call `onSwipe(direction)`
+directly (one click is one swipe) or, when they must use the same path as
+real frames, inject a **whole** swipe — the direction burst and the trailing
+`'None'` frames — because `swipeFromFrame` re-arms only after `'None'` has
+held for 150 ms. A single synthetic frame fires once and then locks forever:
+
+```js
+// Sim panel / keyboard: inject one swipe the way the band streams it — 300 ms of the
+// direction, then 300 ms of 'None' (enough to pass SWIPE_LOCK_MS and re-arm swipeFromFrame).
+function simSwipe(direction, emitFrame) {
+  const t0 = Date.now();
+  for (let i = 0; i < 60; i++) {
+    setTimeout(() => emitFrame({ direction: i < 30 ? direction : 'None', timestamp: t0 + i * 10 }), i * 10);
+  }
+}
+```
+
+Mocks stream `nav_direction` the same way (`'None'` at rest, a ~300 ms burst
+per swipe). `validate.mjs` fails any example that subscribes to
+`nav_direction` without `swipeFromFrame`.
+
 **Mandatory feature :** Connection state MUST reflect
 the **band**, not the WebSocket. The Link service accepts socket
 connections even when no band is paired. Every generated app MUST:
@@ -77,15 +149,15 @@ Every generated app MUST include a **compact, always-visible simulator panel** w
 | `imu_acc` | `Tilt X`, `Tilt Y`, `Tilt Z` (each fires a 5-frame burst at ±2 m/s²) |
 | `imu_gyro` | `Rot X`, `Rot Y`, `Rot Z` (each fires a 5-frame burst at ±10 deg/s) |
 | `imu_quaternion` | `Yaw ±`, `Pitch ±`, `Roll ±`, `Reset` — each click rotates a held Euler state by 15°, converts to a unit quaternion, and emits it as a one-sample frame `{ values: [[w,x,y,z]] }` |
-| `emg` | `Spike` (injects a burst of elevated samples on all 3 channels) |
+| `snc` (`SIGNAL_EMG`, labelled "EMG") | `Spike` (injects a burst of elevated samples on all 3 channels) |
 
 **How each button must fire**
 - `gesture` buttons → `ws.send(JSON.stringify({ command: 'trigger_gesture', data: { type: '<name>' } }))`. This works both when connected to the real band (round-trips through the service) and when the mock is active (mock echoes it back).
 - **All other signals** → emit locally by calling the same handler `ws.onmessage` would dispatch. Example:
   ```js
   function simDir(direction) {
-    // same path the real signal would take
-    handleNavDirection({ direction, timestamp: Date.now() });
+    // same path the real signal would take — a whole swipe (burst + 'None'), see simSwipe
+    simSwipe(direction, handleNavDirection);
     hudDir.textContent = direction;
   }
   ```
@@ -150,16 +222,16 @@ Rules:
   each `[w, x, y, z]`, not three per-axis arrays. Read the latest with
   `values.at(-1)`.
 - `nav_direction` and `navigation` are **mutually exclusive per app** —
-  pick the one that fits the interaction (discrete swipes →
-  `nav_direction`; continuous cursor/scroll → `navigation`). Never wire
+  pick the one that fits the interaction (one action per swipe →
+  `nav_direction`, debounced with `swipeFromFrame`; continuous cursor/scroll → `navigation`). Never wire
   both into the same app.
-- **IMU+Biometric bundle (`imu_acc` + `imu_gyro` + `emg`) is
+- **IMU+Biometric bundle (`imu_acc` + `imu_gyro` + `snc`) is
   inseparable.** If the concept needs any one of them, subscribe to all
   three. The bundle is **mutually exclusive** with `navigation` and
   `nav_direction` — pick directional motion OR the IMU+Biometric bundle,
   never both.
 - Other gesture subtypes (`twist`, `double_twist`, etc.) and other
-  signals (`button`, `imu_acc`, `imu_gyro`, `emg`, `imu_quaternion`) are
+  signals (`button`, `imu_acc`, `imu_gyro`, `snc`, `imu_quaternion`) are
   **off by default**. Only include them when the user's prompt names them,
   names a synonym from the Signal Inference table in
   `references/prompt.md` § "Signal Inference Reference", or describes
@@ -177,11 +249,12 @@ Rules:
 - Mode toggle (Manual / Mudra) is **mandatory** in every generated app — see `references/prompt.md` § "Mode Toggle (Manual / Mudra) — Required"
 - Lazy WS lifecycle: open on Manual→Mudra, close on Mudra→Manual. Manual mode opens NO WebSocket.
 - Subscribe one signal per command: `{ "command": "subscribe", "signal": "<name>" }` — singular `signal`, never `signals`, never an array
-- Motion modes are mutually exclusive: Pointer (`navigation`+`button`) / Direction (`nav_direction`) / IMU+Biometric (`imu_acc`+`imu_gyro`+`emg`, always all three together)
-- IMU+Biometric bundle: `imu_acc`, `imu_gyro`, `emg` always subscribed together — never partially. The bundle is mutually exclusive with `navigation` and `nav_direction`.
+- Motion modes are mutually exclusive: Pointer (`navigation`+`button`) / Direction (`nav_direction`) / IMU+Biometric (`imu_acc`+`imu_gyro`+`snc`, always all three together)
+- IMU+Biometric bundle: `imu_acc`, `imu_gyro`, `snc` always subscribed together — never partially. The bundle is mutually exclusive with `navigation` and `nav_direction`.
 - Hand Orientation (`imu_quaternion`) is **outside** every motion-mode XOR — it is standalone and combines with any other signal, including `navigation` and `nav_direction`. Requires firmware 6.0.12.11 and above. Payload is `data.values` = list of `[w, x, y, z]` samples; read the latest with `values.at(-1)`.
 - Pressure: pick exactly one. Both are Finger pressure 0–100, normalized 0–1. `direct_pressure` is the **new** continuous ungated stream (default). Requires firmware 6.0.12.11 and above. `pinch_pressure` is the **original** tap-to-release filtered stream and works on older firmware. There is no bare `pressure` signal.
 - `gesture` and pressure are mutually exclusive — never combine them
-- `button` combines freely with `gesture`, either pressure mode, `emg`, `imu_acc`, `imu_gyro`, `imu_quaternion` (subject to the Pointer/Direction/IMU motion-mode XOR — `button` belongs to Pointer mode and never combines with `nav_direction`).
+- `button` combines freely with `gesture`, either pressure mode, `snc`, `imu_acc`, `imu_gyro`, `imu_quaternion` (subject to the Pointer/Direction/IMU motion-mode XOR — `button` belongs to Pointer mode and never combines with `nav_direction`).
 - **Navigation sensitivity is gentle by default**: keyboard `step = 3`, sim button `±3`, cursor multiplier `0.002`. Raise only when the prompt explicitly asks for fast/snappy movement. See `references/prompt.md` § "Navigation sensitivity defaults".
+- EMG wire name is `snc`: subscribe with `SIGNAL_EMG` (`const SIGNAL_EMG = 'snc'; // shown to users as EMG`), match `msg.type === SIGNAL_EMG`, never send `emg`
 - Canonical protocol JSON: `references/agent_protocol.json`

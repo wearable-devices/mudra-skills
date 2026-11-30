@@ -113,9 +113,9 @@
 <script>
 /* ── Mudra Protocol Connection (v2) ────────────────────────── */
 const WS_URL = 'ws://127.0.0.1:8766';
-const SIGNALS = ['gesture', 'navigation', 'pressure'];
+const SIGNALS = ['gesture', 'navigation'];
 
-let ws, reconnectTimer, simTimer;
+let ws, reconnectTimer, simTimer, statusTimer;
 let wsOpen = false, deviceReady = false, simulating = true;
 const bus = {};
 
@@ -129,18 +129,25 @@ function connect() {
     ws.onopen = () => {
       wsOpen = true; stopSim(); updateStatus();
       SIGNALS.forEach(s => send({ command: 'subscribe', signal: s }));
+      // The server sends no unsolicited frames: ask for band state now, then every 2 s
+      send({ command: 'get_status' });
+      clearInterval(statusTimer);
+      statusTimer = setInterval(() => send({ command: 'get_status' }), 2000);
     };
     ws.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data);
-        if (msg.type === 'connection_status') {
-          deviceReady = msg.data?.status === 'connected';
+        if (msg.type === 'status') {
+          // get_status response — the band is connected only when it reports firmware + serial
+          const dev = msg.data?.device || {};
+          deviceReady = Boolean(dev.firmware && dev.serial_number);
           updateStatus(); return;
         }
         emit(msg.type, msg.data);
       } catch {}
     };
     ws.onclose = () => {
+      clearInterval(statusTimer);
       wsOpen = false; deviceReady = false; updateStatus();
       startSim();
       clearTimeout(reconnectTimer);
@@ -166,9 +173,6 @@ function startSim() {
   let t = 0, actionTimer = 0;
   simTimer = setInterval(() => {
     t += 0.05;
-    // Gentle pressure
-    const n = Math.max(0, Math.min(1, 0.4 + 0.3 * Math.sin(t * 0.4) + (Math.random() - 0.5) * 0.05));
-    emit('pressure', { value: Math.round(n * 100), normalized: n, timestamp: Date.now() });
     // Navigation to cycle rooms/devices
     actionTimer += 60;
     if (actionTimer >= 3000) {
@@ -412,7 +416,9 @@ on('gesture', (d) => {
   }
 });
 
-on('pressure', (d) => {
+// Not a Mudra signal here: gesture and pressure are mutually exclusive, and this app is
+// gesture-driven. The [ ] keys still adjust the dimmer locally.
+function setDimmer(d) {
   const p = Math.max(0, Math.min(1, d.normalized ?? d.value / 100));
   pressVal.textContent = Math.round(p * 100) + '%';
   pressFill.style.width = Math.round(p * 100) + '%';
@@ -422,7 +428,7 @@ on('pressure', (d) => {
     dev.dimmer = Math.round(p * 100);
     updateDeviceCard(currentDevice);
   }
-});
+}
 
 /* ── Keyboard Fallback ─────────────────────────────────────── */
 document.addEventListener('keydown', (e) => {
@@ -437,7 +443,7 @@ document.addEventListener('keydown', (e) => {
     if (dev && dev.on) {
       dev.dimmer = Math.min(100, dev.dimmer + 5);
       updateDeviceCard(currentDevice);
-      emit('pressure', { value: dev.dimmer, normalized: dev.dimmer / 100, timestamp: Date.now() });
+      setDimmer({ value: dev.dimmer, normalized: dev.dimmer / 100, timestamp: Date.now() });
     }
   }
   if (e.key === '[') {
@@ -445,7 +451,7 @@ document.addEventListener('keydown', (e) => {
     if (dev && dev.on) {
       dev.dimmer = Math.max(0, dev.dimmer - 5);
       updateDeviceCard(currentDevice);
-      emit('pressure', { value: dev.dimmer, normalized: dev.dimmer / 100, timestamp: Date.now() });
+      setDimmer({ value: dev.dimmer, normalized: dev.dimmer / 100, timestamp: Date.now() });
     }
   }
 });
