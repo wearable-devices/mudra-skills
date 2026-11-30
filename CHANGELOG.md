@@ -10,7 +10,7 @@ Versioning is driven by `mudra-plugin/package.json` — the single source of tru
 
 ## [Unreleased]
 
-## [3.3.0] - 2026-11-29
+## [3.3.0] - 2026-11-30
 
 ### Changed
 
