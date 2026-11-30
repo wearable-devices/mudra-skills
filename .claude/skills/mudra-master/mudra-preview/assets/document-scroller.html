@@ -131,9 +131,9 @@
 <script>
 /* ── Mudra Protocol Connection (v2) ────────────────────────── */
 const WS_URL = 'ws://127.0.0.1:8766';
-const SIGNALS = ['navigation', 'gesture', 'pressure'];
+const SIGNALS = ['navigation', 'gesture'];
 
-let ws, reconnectTimer, simTimer;
+let ws, reconnectTimer, simTimer, statusTimer;
 let wsOpen = false, deviceReady = false, simulating = true;
 const bus = {};
 
@@ -147,18 +147,25 @@ function connect() {
     ws.onopen = () => {
       wsOpen = true; stopSim(); updateStatus();
       SIGNALS.forEach(s => send({ command: 'subscribe', signal: s }));
+      // The server sends no unsolicited frames: ask for band state now, then every 2 s
+      send({ command: 'get_status' });
+      clearInterval(statusTimer);
+      statusTimer = setInterval(() => send({ command: 'get_status' }), 2000);
     };
     ws.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data);
-        if (msg.type === 'connection_status') {
-          deviceReady = msg.data?.status === 'connected';
+        if (msg.type === 'status') {
+          // get_status response — the band is connected only when it reports firmware + serial
+          const dev = msg.data?.device || {};
+          deviceReady = Boolean(dev.firmware && dev.serial_number);
           updateStatus(); return;
         }
         emit(msg.type, msg.data);
       } catch {}
     };
     ws.onclose = () => {
+      clearInterval(statusTimer);
       wsOpen = false; deviceReady = false; updateStatus();
       startSim();
       clearTimeout(reconnectTimer);
@@ -187,9 +194,6 @@ function startSim() {
     /* gentle auto-scroll via navigation */
     const dy = Math.round(1.5 + Math.sin(t * 0.2) * 1);
     emit('navigation', { delta_x: 0, delta_y: dy, timestamp: Date.now() });
-    /* pressure for scroll speed */
-    const n = Math.max(0, Math.min(1, 0.3 + 0.15 * Math.sin(t * 0.4) + (Math.random() - 0.5) * 0.05));
-    emit('pressure', { value: Math.round(n * 100), normalized: n, timestamp: Date.now() });
     /* occasional bookmark */
     if (Math.random() < 0.002) {
       emit('gesture', { type: 'tap', confidence: 0.9, timestamp: Date.now() });
@@ -425,10 +429,12 @@ on('gesture', (d) => {
   if (type === 'double_twist') clearBookmarks();
 });
 
-on('pressure', (d) => {
+// Not a Mudra signal here: gesture and pressure are mutually exclusive, and this app is
+// gesture-driven. The [ ] keys still adjust the scroll speed locally.
+function setScrollSpeed(d) {
   scrollSpeedMult = Math.max(0, Math.min(1, d.normalized ?? d.value / 100));
   document.getElementById('speedFill').style.width = Math.round(scrollSpeedMult * 100) + '%';
-});
+}
 
 /* ── Keyboard Fallback ─────────────────────────────────────── */
 let kbSpeed = 0.3;
@@ -448,11 +454,11 @@ document.addEventListener('keydown', (e) => {
   if (e.code === 'KeyS') toggleScanMode();
   if (e.key === ']') {
     kbSpeed = Math.min(1, kbSpeed + 0.1);
-    emit('pressure', { value: Math.round(kbSpeed * 100), normalized: kbSpeed, timestamp: Date.now() });
+    setScrollSpeed({ value: Math.round(kbSpeed * 100), normalized: kbSpeed, timestamp: Date.now() });
   }
   if (e.key === '[') {
     kbSpeed = Math.max(0, kbSpeed - 0.1);
-    emit('pressure', { value: Math.round(kbSpeed * 100), normalized: kbSpeed, timestamp: Date.now() });
+    setScrollSpeed({ value: Math.round(kbSpeed * 100), normalized: kbSpeed, timestamp: Date.now() });
   }
 });
 

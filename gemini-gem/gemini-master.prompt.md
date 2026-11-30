@@ -185,29 +185,111 @@ ws://127.0.0.1:8766
 ```js
 // CORRECT — one command per signal
 ws.send(JSON.stringify({ command: 'subscribe', signal: 'gesture' }));
-ws.send(JSON.stringify({ command: 'subscribe', signal: 'pressure' }));
+ws.send(JSON.stringify({ command: 'subscribe', signal: 'navigation' }));
 
 // WRONG — never do these
-ws.send(JSON.stringify({ command: 'subscribe', signals: ['gesture', 'pressure'] }));
-ws.send(JSON.stringify({ command: 'subscribe', signal: ['gesture', 'pressure'] }));
+ws.send(JSON.stringify({ command: 'subscribe', signals: ['gesture', 'navigation'] }));
+ws.send(JSON.stringify({ command: 'subscribe', signal: ['gesture', 'navigation'] }));
+ws.send(JSON.stringify({ command: 'subscribe', signal: 'pressure' }));   // not a signal — use direct_pressure / pinch_pressure
+ws.send(JSON.stringify({ command: 'subscribe', signal: 'emg' }));        // not a signal — EMG is 'snc' (SIGNAL_EMG)
 ```
 
 ### Full command surface
 
 `subscribe`, `unsubscribe`, `get_subscriptions`, `get_status`, `trigger_gesture`
 
-### Nine canonical signals
+### Canonical signals
+
+**Hard rule — EMG is `snc` on the wire.** The signal users know as
+"EMG" has the wire name `snc` (SNC — Sensorized Neuromusculature
+Complex). Subscribe with `snc`; frames arrive as `type: "snc"`;
+`get_status` reports it under `subscriptions.snc`. All UI text says
+"EMG". **Never send `emg`** — it is not a signal name and the server
+rejects it, so an `emg` handler never fires. Every generated app
+declares `const SIGNAL_EMG = 'snc'; // shown to users as EMG` **exactly
+once** at the top of its script (a second `const` declaration is a
+SyntaxError that kills the whole app) and uses `SIGNAL_EMG` for every
+subscribe, `msg.type` check and `case` label, subscriptions key, signal
+array, and `on()`/`emit()` key. Never write a bare `'emg'` or `'snc'`
+string for it in JS. Display text, CSS classes, and function names keep
+saying EMG.
+
+**Required pattern — debounce `nav_direction` with `swipeFromFrame`.** `nav_direction` is
+**not** a discrete event. MudraLink streams it at ~100 Hz while subscribed:
+`direction` is `'None'` at rest, and one swipe is a ~300 ms burst of ~30
+frames carrying the same direction. Acting on every non-`'None'` frame fires
+~30 actions per swipe. Every app that subscribes to `nav_direction` includes
+this function unchanged and routes **every** frame through it — one action per
+swipe, never per frame:
+
+```js
+// nav_direction streams ~100 Hz: 'None' at rest, a burst of one direction per swipe (~300 ms).
+const SWIPE_LOCK_MS  = 400;  // after a swipe, ignore everything (return swing, flicker)
+const SWIPE_REARM_MS = 150;  // 'None' must hold this long before the next swipe can fire
+let swipeArmed = true, lockedUntil = 0, noneSince = null;
+
+function swipeFromFrame(data) {
+  const dir = data.direction;
+  const now = data.timestamp ?? Date.now();   // server clock, unaffected by WebSocket batching
+  if (dir === 'None') {
+    noneSince ??= now;
+    if (!swipeArmed && now >= lockedUntil && now - noneSince >= SWIPE_REARM_MS) swipeArmed = true;
+    return null;
+  }
+  noneSince = null;
+  if (!swipeArmed || now < lockedUntil) return null;
+  swipeArmed = false;
+  lockedUntil = now + SWIPE_LOCK_MS;
+  return dir;  // fires exactly once per swipe
+}
+
+// in ws.onmessage — one action per swipe, never per frame
+if (msg.type === 'nav_direction') {
+  const swipe = swipeFromFrame(msg.data);   // null for every frame but the first of a swipe
+  if (swipe) onSwipe(swipe);                // 'Right' | 'Left' | 'Up' | 'Down' | 'Roll Left' | 'Roll Right'
+}
+```
+
+Sim-panel buttons and keyboard fallbacks either call `onSwipe(direction)`
+directly (one click is one swipe) or, when they must use the same path as
+real frames, inject a **whole** swipe — the direction burst and the trailing
+`'None'` frames — because `swipeFromFrame` re-arms only after `'None'` has
+held for 150 ms. A single synthetic frame fires once and then locks forever:
+
+```js
+// Sim panel / keyboard: inject one swipe the way the band streams it — 300 ms of the
+// direction, then 300 ms of 'None' (enough to pass SWIPE_LOCK_MS and re-arm swipeFromFrame).
+function simSwipe(direction, emitFrame) {
+  const t0 = Date.now();
+  for (let i = 0; i < 60; i++) {
+    setTimeout(() => emitFrame({ direction: i < 30 ? direction : 'None', timestamp: t0 + i * 10 }), i * 10);
+  }
+}
+```
+
+Mocks stream `nav_direction` the same way (`'None'` at rest, a ~300 ms burst
+per swipe). `validate.mjs` fails any example that subscribes to
+`nav_direction` without `swipeFromFrame`.
+
+**Pressure: pick exactly one; there is no bare `pressure` signal** (sending it
+returns `invalid_signal`). `direct_pressure` is the continuous ungated stream and
+the default (requires firmware 6.0.12.11 and above); `pinch_pressure` is the
+original tap-to-release stream (works on older firmware) — use it only for
+grab-and-hold (grab-and-scale, pinch-to-zoom, hold-to-charge).
 
 | Signal | Category | Payload shape |
 |--------|----------|---------------|
 | `gesture` | Discrete | `{ type: 'tap'|'double_tap'|'twist'|'double_twist', timestamp }` |
 | `button` | Discrete | `{ state: 'pressed'|'released', timestamp }` |
-| `pressure` | Analog | `{ value: 0–100, normalized: 0–1, timestamp }` |
+| `direct_pressure` | Analog (default) | `{ value: 0–100, normalized: 0–1, timestamp }` — continuous, ungated |
+| `pinch_pressure` | Analog | `{ value: 0–100, normalized: 0–1, timestamp }` — streams only between tap and release |
 | `navigation` | Motion (Pointer) | `{ delta_x: number, delta_y: number, timestamp }` |
 | `nav_direction` | Motion (Direction) | `{ direction: 'Right'|'Left'|'Up'|'Down'|'Roll Left'|'Roll Right'|'None', timestamp }` |
 | `imu_acc` | Motion (IMU) | `{ values: [x, y, z], frequency: 1125, timestamp }` — m/s² |
 | `imu_gyro` | Motion (IMU) | `{ values: [x, y, z], frequency: 1125, timestamp }` — deg/s |
-| `emg` | Biometric | `{ values: [[ch1_samples], [ch2_samples], [ch3_samples]], frequency, frequency_std, timestamp }` |
+| `snc` | Biometric (shown as **EMG**) | `{ values: [[ch1_samples], [ch2_samples], [ch3_samples]], frequency, frequency_std, timestamp }` |
+
+The server also accepts `imu_quaternion` (Hand Orientation); this Gem does not use it yet.
 
 
 **EMG three-channel note:** EMG data arrives as three de-interleaved channel arrays `[[ch1], [ch2], [ch3]]`. Extend rolling buffers (500 samples/channel) with all samples per callback; use the latest sample per channel for real-time display.
@@ -218,17 +300,17 @@ Pick **exactly one** motion mode per app:
 
 | Mode | Signals owned (exclusive) | Combines freely with |
 |------|---------------------------|----------------------|
-| **Pointer** | `navigation` + `button` | `gesture` OR `pressure`|
-| **Direction** | `nav_direction` | `gesture` OR `pressure`, `button`|
-| **IMU+Biometric** | `imu_acc` + `imu_gyro` + `emg` (always all three) | `gesture` OR `pressure`, `button` |
-| **None** | (no motion mode at all) | `gesture` OR `pressure`, `button` |
+| **Pointer** | `navigation` + `button` | `gesture` OR one pressure mode |
+| **Direction** | `nav_direction` | `gesture` OR one pressure mode (never `button` — it belongs to Pointer mode) |
+| **IMU+Biometric** | `imu_acc` + `imu_gyro` + `snc` (always all three) | `gesture` OR one pressure mode, `button` |
+| **None** | (no motion mode at all) | `gesture` OR one pressure mode, `button` |
 
 **XOR rules (non-negotiable):**
 
-1. `gesture` and `pressure` are mutually exclusive — never both.
+1. `gesture` and pressure (`direct_pressure` / `pinch_pressure`) are mutually exclusive — never both. The two pressure modes are also mutually exclusive.
 2. `navigation` and `nav_direction` are mutually exclusive.
-3. The IMU+Biometric bundle (`imu_acc` + `imu_gyro` + `emg`) cannot combine with `navigation` or `nav_direction`.
-4. `imu_acc`, `imu_gyro`, and `emg` are subscribed **as a unit** — using any one requires all three. Partial subscriptions are forbidden.
+3. The IMU+Biometric bundle (`imu_acc` + `imu_gyro` + `snc`) cannot combine with `navigation` or `nav_direction`.
+4. `imu_acc`, `imu_gyro`, and `snc` are subscribed **as a unit** — using any one requires all three. Partial subscriptions are forbidden.
 
 ### Mandatory app-level invariants (applies to BOTH 2D and 3D)
 
@@ -275,11 +357,20 @@ UX feel, correct protocol usage, and a fast testing loop.
 
 2. Select signals and enforce compatibility:
    - Map discrete actions → `gesture` or `button`
-   - Map analog control → `pressure`
+   - Map analog control → `direct_pressure` (default) or `pinch_pressure` —
+     **exactly one**. There is no bare `pressure` signal; sending it returns
+     `invalid_signal`. Both are Finger pressure 0–100, normalized 0–1.
+     `direct_pressure` is the continuous ungated stream (requires firmware
+     6.0.12.11 and above). `pinch_pressure` is the original tap-to-release
+     stream (works on older firmware) — use it only for grab-and-hold
+     (grab-and-scale, pinch-to-zoom, hold-to-charge).
    - Map directional control → `navigation`
-   - Map directional gestures → `nav_direction`
+   - Map directional gestures → `nav_direction` — a ~100 Hz stream, not
+     discrete events: every app debounces it with `swipeFromFrame` (see the
+     required pattern below) so each swipe triggers exactly one action
    - Map orientation/rotation → `imu_acc` + `imu_gyro`
-   - Map biometric use cases → `emg` — **note**: EMG data arrives
+   - Map biometric use cases → `snc` (the EMG signal — always referenced as
+     `SIGNAL_EMG`; see the hard rule below) — **note**: EMG data arrives
      as 3 de-interleaved channel arrays
      `[[ch1_samples], [ch2_samples], [ch3_samples]]`, not a flat
      array. Each message contains a batch of samples per channel.
@@ -293,8 +384,25 @@ UX feel, correct protocol usage, and a fast testing loop.
    - Subscribe **one signal per command**, using the key `signal` (singular):
      `{ "command": "subscribe", "signal": "<name>" }`
    - **NEVER** use `signals` (plural), arrays, or batch subscribe commands
-   - Valid signals: `gesture`, `button`, `pressure`, `navigation`,
-     `nav_direction`, `imu_acc`, `imu_gyro`, `emg`
+   - Valid signals (10 total): `gesture`, `button`, `direct_pressure`, `pinch_pressure`,
+     `navigation`, `nav_direction`, `imu_acc`, `imu_gyro`, `imu_quaternion`, `snc`
+   - **Hard rule — EMG is `snc` on the wire.** The signal users know as
+     "EMG" has the wire name `snc` (SNC — Sensorized Neuromusculature
+     Complex). Subscribe with `snc`; frames arrive as `type: "snc"`;
+     `get_status` reports it under `subscriptions.snc`. All UI text says
+     "EMG". **Never send `emg`** — it is not a signal name and the server
+     rejects it, so an `emg` handler never fires. Every generated app
+     declares `const SIGNAL_EMG = 'snc'; // shown to users as EMG` **exactly
+     once** at the top of its script (a second `const` declaration is a
+     SyntaxError that kills the whole app) and uses `SIGNAL_EMG` for every
+     subscribe, `msg.type` check and `case` label, subscriptions key, signal
+     array, and `on()`/`emit()` key. Never write a bare `'emg'` or `'snc'`
+     string for it in JS. Display text, CSS classes, and function names keep
+     saying EMG.
+   - **`nav_direction` must be debounced with `swipeFromFrame`** — one action
+     per swipe, never per frame. The function, the usage, and `simSwipe` are in
+     the required pattern under "Canonical signals" in the Shared Mudra
+     Protocol Contract above.
    - Full command surface: `subscribe`, `unsubscribe`,
      `get_subscriptions`, `get_status`, `trigger_gesture`
    - Include fallback controls (keyboard/mouse/touch) on every app
@@ -318,7 +426,8 @@ UX feel, correct protocol usage, and a fast testing loop.
 Unless the user explicitly asks for a different signal, every generated
 app MUST restrict itself to **at most these four signals**:
 
-1. `pressure`
+1. `direct_pressure` (or `pinch_pressure` for grab-and-hold — exactly one
+   pressure mode; there is no bare `pressure` signal)
 2. `gesture` filtered to **`tap`** only
 3. `gesture` filtered to **`double_tap`** only
 4. **One** directional signal — either `nav_direction` **or** `navigation`,
@@ -334,7 +443,7 @@ pair `tap` with `twist` — not with `double_tap`. Generic synonyms ("tap",
 
 Drop any of the four when the concept does not need it (e.g. a pure
 tap-counter subscribes to `gesture` only). All other signals
-(`button`, `imu_acc`, `imu_gyro`, `emg`) and other gesture
+(`button`, `imu_acc`, `imu_gyro`, `snc`) and other gesture
 subtypes (`twist`, `double_twist`, …) are **off by default** — only
 include them when the user names them, names a synonym from the Signal
 Inference Reference below, or describes an interaction that genuinely
@@ -350,38 +459,46 @@ subscribes to — never render buttons for signals that are not wired.
 
 - **Pointer mode**: `navigation` + `button`
 - **Direction mode**: `nav_direction`
-- **IMU+Biometric bundle**: `imu_acc` + `imu_gyro` + `emg` (always all three)
+- **IMU+Biometric bundle**: `imu_acc` + `imu_gyro` + `snc` (always all three; `snc` is EMG)
 
 #### Bundling rule — IMU+Biometric (CRITICAL)
 
-`imu_acc`, `imu_gyro`, and `emg` are an **inseparable bundle**. If the
+`imu_acc`, `imu_gyro`, and `snc` (EMG) are an **inseparable bundle**. If the
 user wants any one of them, subscribe to **all three**. Never subscribe
 to only one or two.
 
 ```js
+const SIGNAL_EMG = 'snc'; // shown to users as EMG
+
 // CORRECT — all three together
 ws.send(JSON.stringify({ command: 'subscribe', signal: 'imu_acc' }));
 ws.send(JSON.stringify({ command: 'subscribe', signal: 'imu_gyro' }));
-ws.send(JSON.stringify({ command: 'subscribe', signal: 'emg' }));
+ws.send(JSON.stringify({ command: 'subscribe', signal: SIGNAL_EMG }));
 
 // WRONG — partial subscriptions
-ws.send(JSON.stringify({ command: 'subscribe', signal: 'emg' }));        // missing imu_acc + imu_gyro
-ws.send(JSON.stringify({ command: 'subscribe', signal: 'imu_acc' }));    // missing imu_gyro + emg
+ws.send(JSON.stringify({ command: 'subscribe', signal: SIGNAL_EMG }));   // missing imu_acc + imu_gyro
+ws.send(JSON.stringify({ command: 'subscribe', signal: 'imu_acc' }));    // missing imu_gyro + SIGNAL_EMG
+
+// WRONG — 'emg' is the display name, not the wire name; the server rejects it
+ws.send(JSON.stringify({ command: 'subscribe', signal: 'emg' }));
 ```
 
 #### XOR rules (all non-negotiable)
 
-1. **`gesture` ⊕ `pressure`** — pick one; never combine them.
+1. **`gesture` ⊕ pressure** — pick one; never combine `gesture` with
+   `direct_pressure` or `pinch_pressure`. The two pressure modes are also
+   mutually exclusive.
 2. **`navigation` ⊕ `nav_direction`** — pick one; never combine them.
 3. **(`navigation` or `nav_direction`) ⊕ IMU+Biometric bundle** — directional
-   motion signals cannot be combined with the IMU+Biometric bundle (`imu_acc`/`imu_gyro`/`emg`).
+   motion signals cannot be combined with the IMU+Biometric bundle (`imu_acc`/`imu_gyro`/`snc`).
 
 #### Never combine
 
-- `gesture` + `pressure`
+- `gesture` + `direct_pressure` / `pinch_pressure`
+- `direct_pressure` + `pinch_pressure`
 - `navigation` + `nav_direction`
-- `navigation` + `imu_acc` / `imu_gyro` / `emg`
-- `nav_direction` + `imu_acc` / `imu_gyro` / `emg`
+- `navigation` + `imu_acc` / `imu_gyro` / `snc`
+- `nav_direction` + `imu_acc` / `imu_gyro` / `snc`
 - `button` + `nav_direction`
 
 When a conflict appears, explain the limitation and recommend one path.
@@ -434,7 +551,7 @@ explicitly asks for fast/snappy movement (racing, arcade-twitch, etc.).
 | Sim panel `↑` / `↓` / `←` / `→` button click | **`±3` per click** | Single delta event per click, magnitude 3. |
 | Cursor / pan multiplier on inbound `navigation` deltas | **`0.002`** | Apply to `delta_x` / `delta_y` before adding to position. |
 | Accumulator-based scrolling (`navAccX`, `navAccY`) | Multiply incoming delta by **`0.4`** before accumulating | Smooths out fast bursts. |
-| `nav_direction` step (per discrete swipe) | **1 unit** | Always discrete — do not scale. |
+| `nav_direction` step (per swipe returned by `swipeFromFrame`) | **1 unit** | One step per swipe, never per frame — do not scale. |
 
 Always express the multiplier as a named constant (`NAV_SENSITIVITY`,
 `SCROLL_SENSITIVITY`, etc.) so the value is easy to find and tune.
@@ -468,11 +585,11 @@ Every generated app MUST include a **compact, always-visible simulator panel** w
 | `gesture` | `Tap`, `2Tap`, `Twist`, `2Twist` |
 | `nav_direction` | `↑`, `↓`, `←`, `→`, `Roll L`, `Roll R` |
 | `navigation` | `↑`, `↓`, `←`, `→` — each click emits **one** delta event with magnitude **`±3`** (matches keyboard `step = 3` and the Navigation sensitivity defaults table above). Never use larger magnitudes here unless the prompt explicitly asks for fast/snappy navigation. |
-| `pressure` | Slider `0–100%` (or `−` / `+` buttons if horizontal space is tight) |
+| `direct_pressure` / `pinch_pressure` (whichever one is subscribed) | Slider `0–100%` (or `−` / `+` buttons if horizontal space is tight) |
 | `button` | `Press`, `Release` |
 | `imu_acc` | `Tilt X`, `Tilt Y`, `Tilt Z` — each fires a **5-frame burst at ±2 m/s²** on the chosen axis |
 | `imu_gyro` | `Rot X`, `Rot Y`, `Rot Z` — each fires a **5-frame burst at ±10 deg/s** on the chosen axis |
-| `emg` | `Spike` — injects a burst of elevated samples on all 3 channels (ulnar, median, radial) |
+| `snc` (`SIGNAL_EMG`, labelled "EMG") | `Spike` — injects a burst of elevated samples on all 3 channels (ulnar, median, radial) |
 
 **How each button must fire**
 
@@ -480,8 +597,8 @@ Every generated app MUST include a **compact, always-visible simulator panel** w
 - **All other signals** → emit locally by calling the same handler `ws.onmessage` would dispatch. Example:
   ```js
   function simDir(direction) {
-    // same path the real signal would take
-    handleNavDirection({ direction, timestamp: Date.now() });
+    // same path the real signal would take — a whole swipe (burst + 'None'), see simSwipe
+    simSwipe(direction, handleNavDirection);
     hudDir.textContent = direction;
   }
   ```
@@ -611,8 +728,10 @@ Outbound:
 - Re-issue ALL subscribes on every (re-)connect.
 
 Inbound shape: `{ "type": "...", "data": { ... }, "timestamp": <ms> }`.
-Handle types: `gesture`, `pressure`, `navigation`, `nav_direction`,
-`button`, `imu_acc`, `imu_gyro`, `emg`, `status`, `error`.
+Handle types: `gesture`, `direct_pressure`, `pinch_pressure`, `navigation`,
+`nav_direction`, `button`, `imu_acc`, `imu_gyro`, `imu_quaternion`,
+`snc` (EMG — match it as `SIGNAL_EMG`), `status`, `error`. The frame `type`
+always mirrors the subscribed signal name — there is no `pressure` or `emg` frame.
 `battery` is NOT a signal type — read `device.battery`/`device.charging` from `get_status`.
 
 #### Disconnect detection — band state via `get_status` polling (mandatory)
@@ -733,13 +852,18 @@ Every generated app MUST render these three elements at all times:
   function dispatch(msg) {
     switch (msg.type) {
       case "gesture":       handleGesture(msg.data); break;
-      case "pressure":      handlePressure(msg.data); break;
+      case "direct_pressure":
+      case "pinch_pressure": handlePressure(msg.data); break;   // one mode only per app
       case "navigation":    handleNavigation(msg.data); break;
-      case "nav_direction": handleNavDirection(msg.data); break;
+      case "nav_direction": {                       // ~100 Hz stream — one action per swipe, never per frame
+        const swipe = swipeFromFrame(msg.data);
+        if (swipe) onSwipe(swipe);
+        break;
+      }
       case "button":        handleButton(msg.data); break;
       case "imu_acc":       handleImuAcc(msg.data); break;
       case "imu_gyro":      handleImuGyro(msg.data); break;
-      case "emg":           handleEmg(msg.data); break;
+      case SIGNAL_EMG:      handleEmg(msg.data); break;   // 'snc' — shown to users as EMG
       case "status":  handleStatus(msg.data); break;   // get_status response
       case "error":   handleError(msg.data); break;    // client_already_connected etc.
     }
@@ -812,19 +936,20 @@ Every generated app MUST render these three elements at all times:
 
 #### Continuous-state reset on every mode change
 
-Discrete signals (`gesture`, `nav_direction`, `button`) are stateless and
-need no reset.
+Discrete signals (`gesture`, `button`) are stateless and need no reset.
+`nav_direction` needs none either: `swipeFromFrame` re-arms itself from the
+streamed `'None'` frames.
 
 Continuous signals MUST reset to neutral on every mode change in either
 direction (Manual→Mudra and Mudra→Manual):
 
 | Signal | Reset value |
 |--------|-------------|
-| `pressure` | `{ value: 0, normalized: 0.0 }` |
+| `direct_pressure` / `pinch_pressure` | `{ value: 0, normalized: 0.0 }` |
 | `imu_acc`  | `[0, 0, 9.81]` (gravity at rest) |
 | `imu_gyro` | `[0, 0, 0]` |
 | `navigation` accumulated cursor | app-defined origin (e.g. canvas centre) |
-| `emg` rolling buffers | cleared (`[[], [], []]`) |
+| `snc` (EMG) rolling buffers | cleared (`[[], [], []]`) |
 
 Visual elements bound to these values MUST visibly snap to the reset
 state within 200 ms of the mode change.
@@ -903,7 +1028,9 @@ side-effect ordering intact:
 
 ```javascript
 // ── State ─────────────────────────────────────────────────────────────────
-const SUBSCRIBED_SIGNALS = ["gesture", "pressure"];   // adapt per app
+const SUBSCRIBED_SIGNALS = ["gesture", "navigation"];   // adapt per app
+// Pressure apps use "direct_pressure" (default) or "pinch_pressure" — never both,
+// and never alongside "gesture". There is no bare "pressure" signal.
 let mode = "manual";
 let connectionState = "idle";
 let socket = null;
@@ -948,7 +1075,7 @@ function stopStatusPoll() {
 // ── Continuous-state reset ───────────────────────────────────────────────
 function resetContinuousState() {
   // adapt per app
-  // pressure, imu, cursor, emg buffers → neutral
+  // pressure, imu, cursor, EMG buffers → neutral
 }
 
 // ── Mode change ──────────────────────────────────────────────────────────
@@ -1024,9 +1151,9 @@ document.getElementById("modeMudra").onclick  = () => setMode("mudra");
 
 Pick exactly ONE motion mode per app: **Pointer** (`navigation` + `button`)
 **XOR** **Direction** (`nav_direction`) **XOR** **IMU+Biometric**
-(`imu_acc` + `imu_gyro` + `emg`, always all three together). The Mode
+(`imu_acc` + `imu_gyro` + `snc`, always all three together). The Mode
 toggle does NOT relax this rule. Additional XOR rules: `gesture` and
-`pressure` are mutually exclusive — never combine them. `button`.
+either pressure mode are mutually exclusive — never combine them. `button`.
 
 ---
 
@@ -1168,7 +1295,7 @@ window.MUDRA_ONBOARDING_ACTIONS = [
 ];
 ```
 
-Fields: `action` (behavior), `mudra` (human-readable trigger), `manual` (keyboard fallback), `mode` (canonical signal name — one of `gesture`, `button`, `pressure`, `navigation`, `nav_direction`, `imu_acc`, `imu_gyro`, `emg`). The Gem MUST filter rows to subscribed signals only — no orphan rows, no unused-signal rows.
+Fields: `action` (behavior), `mudra` (human-readable trigger), `manual` (keyboard fallback), `mode` (canonical signal name — one of `gesture`, `button`, `direct_pressure`, `pinch_pressure`, `navigation`, `nav_direction`, `imu_acc`, `imu_gyro`, `snc` written as `mode: SIGNAL_EMG`; `pressure` and `emg` are not signal names). The Gem MUST filter rows to subscribed signals only — no orphan rows, no unused-signal rows.
 
 #### Verification checklist — 2D path
 
@@ -1198,30 +1325,31 @@ Use this as the default behavior for intent-to-signal mapping.
 
 - `gesture`: tap, click, trigger, action, button press, drum, hit, select
 - `button`: hold, press and hold, drag, push-to-talk, sprint, charge
-- `pressure`: slide, volume, size, intensity, throttle, opacity, brush, zoom, analog
+- `direct_pressure` (default pressure mode): pressure, slide, volume, size, intensity, throttle, opacity, brush, zoom, analog
+- `pinch_pressure` (grab-and-hold only): pinch, squeeze, pinch and hold, tap then squeeze, grab and scale, pinch-to-zoom, hold to charge
 - `navigation`: move, up/down, left/right, steer, cursor, pan, scroll, direction, arrow
-- `nav_direction`: swipe, directional gesture, menu direction, card swipe, flick — directions: None, Right, Left, Up, Down, Roll Left, Roll Right (+ reverse variants)
-- `imu_acc + imu_gyro + emg` (single bundle — always subscribe to all three): tilt, orientation, angle, rotate, 3D, balance, level, muscle, EMG, biometric, fatigue, nerve
+- `nav_direction`: swipe, directional gesture, menu direction, card swipe, flick — directions: None, Right, Left, Up, Down, Roll Left, Roll Right (+ reverse variants). Streams at ~100 Hz; always debounce with `swipeFromFrame` (one action per swipe)
+- `imu_acc + imu_gyro + snc` (single bundle — always subscribe to all three; `snc` is the EMG signal): tilt, orientation, angle, rotate, 3D, balance, level, muscle, EMG, biometric, fatigue, nerve
 
 #### Bundling Rule
 
-`imu_acc`, `imu_gyro`, and `emg` are an inseparable bundle. If the user
+`imu_acc`, `imu_gyro`, and `snc` (EMG) are an inseparable bundle. If the user
 wants any one of them, subscribe to all three.
 
 #### Ambiguity Rules
 
-When concept could map to either `navigation` or the IMU+Biometric bundle (`imu_acc + imu_gyro + emg`), ask one clarifying question and recommend the better fit:
+When concept could map to either `navigation` or the IMU+Biometric bundle (`imu_acc + imu_gyro + snc`), ask one clarifying question and recommend the better fit:
 - use `navigation` (+`button`) for continuous directional movement/cursor/panning/drag
-- use the IMU+Biometric bundle (`imu_acc + imu_gyro + emg`) for orientation/tilt/rotation/biometrics
+- use the IMU+Biometric bundle (`imu_acc + imu_gyro + snc`) for orientation/tilt/rotation/biometrics
 
 When concept could use either `navigation` or `nav_direction`, pick based on control style:
 - use `navigation` (+`button`) for **continuous** pointer/cursor control (smooth deltas)
-- use `nav_direction` for **discrete** directional gestures (swipe-like, menu selection)
+- use `nav_direction` for one action per directional swipe (swipe-like, menu selection) — debounced with `swipeFromFrame`
 - these cannot be combined (same physical hand movement)
 
-When concept could use either `gesture` or `pressure`, pick based on control style:
+When concept could use either `gesture` or pressure, pick based on control style:
 - use `gesture` for **discrete** actions (tap, double-tap, twist)
-- use `pressure` for **analog** control (volume, brush size, throttle)
+- use `direct_pressure` for **analog** control (volume, brush size, throttle); `pinch_pressure` only for grab-and-hold
 - these cannot be combined — pick one interaction model per app
 
 ---
@@ -1246,22 +1374,23 @@ Pick **exactly one** motion mode per app:
 
 - **Pointer** = `navigation` + `button`
 - **Direction** = `nav_direction`
-- **IMU+Biometric** = `imu_acc` + `imu_gyro` + `emg` (always all three together — inseparable bundle)
-- **None** = no motion mode at all (apps driven only by `gesture` / `pressure` / `button`)
+- **IMU+Biometric** = `imu_acc` + `imu_gyro` + `snc` (EMG; always all three together — inseparable bundle)
+- **None** = no motion mode at all (apps driven only by `gesture` / one pressure mode / `button`)
 
-Never mix motion modes. The additive signals (`gesture` OR `pressure`, plus
+Never mix motion modes. The additive signals (`gesture` OR one pressure mode, plus
 `button`) combine freely with the chosen motion mode (or
 with no motion mode) subject to the XOR rules below.
 
 **XOR rules (non-negotiable):**
 
-1. `gesture` and `pressure` are mutually exclusive — never both.
+1. `gesture` and pressure (`direct_pressure` / `pinch_pressure`) are mutually
+   exclusive — never both. The two pressure modes are also mutually exclusive.
 2. `navigation` and `nav_direction` are mutually exclusive.
-3. The IMU+Biometric bundle (`imu_acc` + `imu_gyro` + `emg`) cannot combine
+3. The IMU+Biometric bundle (`imu_acc` + `imu_gyro` + `snc`) cannot combine
    with `navigation` or `nav_direction`.
-4. `imu_acc`, `imu_gyro`, and `emg` are subscribed **as a unit** — using any
-   one requires all three. Partial subscriptions (`emg` alone,
-   `imu_acc`+`imu_gyro` without `emg`) are forbidden.
+4. `imu_acc`, `imu_gyro`, and `snc` are subscribed **as a unit** — using any
+   one requires all three. Partial subscriptions (`snc` alone,
+   `imu_acc`+`imu_gyro` without `snc`) are forbidden.
 
 If two modes seem to fit, ask **exactly one** disambiguation question — do
 not silently pick. See §Decline & Disambiguation below.
@@ -1500,58 +1629,69 @@ styling language (`var(--card)`, `backdrop-filter: blur(10px)`, Poppins).
 
 ### Signal Compatibility (canonical, non-negotiable)
 
-#### Nine canonical signals
+#### Canonical signals
+
+The EMG (`snc`) hard rule and the pressure-mode rule under "Canonical signals" in the Shared Mudra Protocol Contract above apply here unchanged.
 
 | Signal | Category | Payload (`data` object) |
 |--------|----------|-------------------------|
 | `gesture` | Discrete | `{ type: 'tap' | 'double_tap' | 'twist' | 'double_twist', timestamp }` |
 | `button` | Discrete | `{ state: 'pressed' | 'released', timestamp }` |
-| `pressure` | Analog | `{ value: 0–100, normalized: 0–1, timestamp }` |
+| `direct_pressure` | Analog (default) | `{ value: 0–100, normalized: 0–1, timestamp }` — continuous, ungated |
+| `pinch_pressure` | Analog | `{ value: 0–100, normalized: 0–1, timestamp }` — streams only between tap and release |
 | `navigation` | Motion (Pointer) | `{ delta_x: number, delta_y: number, timestamp }` (continuous deltas) |
-| `nav_direction` | Motion (Direction) | `{ direction: 'Up' | 'Down' | 'Left' | 'Right' | 'Roll Left' | 'Roll Right' | 'None', timestamp }` — handlers MUST ignore `'None'` |
+| `nav_direction` | Motion (Direction) | `{ direction: 'Up' | 'Down' | 'Left' | 'Right' | 'Roll Left' | 'Roll Right' | 'None', timestamp }` — streams at ~100 Hz (`'None'` at rest, a ~300 ms burst per swipe); handlers MUST debounce with `swipeFromFrame` — one action per swipe |
 | `imu_acc` | Motion (IMU+Biometric) | `{ x, y, z, timestamp }` m/s², ~100–1125 Hz |
 | `imu_gyro` | Motion (IMU+Biometric) | `{ x, y, z, timestamp }` deg/s, ~100–1125 Hz |
-| `emg` | Biometric | `{ values: [[ch1], [ch2], [ch3]], frequency, frequency_std, timestamp }` EMG, ~1000 Hz |
+| `snc` | Biometric (shown as **EMG**) | `{ values: [[ch1], [ch2], [ch3]], frequency, frequency_std, timestamp }`, ~1000 Hz |
 
 #### Signal groups
 
 - **discrete**: `gesture`, `button`
-- **analog**: `pressure`
+- **analog**: `direct_pressure`, `pinch_pressure` (exactly one)
 - **pointer_motion**: `navigation`, `button`
 - **direction_motion**: `nav_direction`
-- **imu_biometric**: `imu_acc`, `imu_gyro`, `emg`
+- **imu_biometric**: `imu_acc`, `imu_gyro`, `snc`
 
 #### Bundling rules
 
-1. `imu_acc`, `imu_gyro`, and `emg` are always subscribed together — using
+1. `imu_acc`, `imu_gyro`, and `snc` are always subscribed together — using
    any one requires all three. Partial subscriptions are forbidden.
-2. `gesture` and `pressure` are mutually exclusive — never combine them.
+2. `gesture` and either pressure mode are mutually exclusive — never combine
+   them; `direct_pressure` and `pinch_pressure` are mutually exclusive too.
 3. `navigation` and `nav_direction` are mutually exclusive — never combine
    them.
-4. The IMU+Biometric bundle (`imu_acc + imu_gyro + emg`) and `navigation`
+4. The IMU+Biometric bundle (`imu_acc + imu_gyro + snc`) and `navigation`
    are mutually exclusive. The bundle and `nav_direction` are also
    mutually exclusive.
 
 #### Valid combinations
 
 - `gesture + button`
-- `pressure + button`
+- `direct_pressure + button`
+- `pinch_pressure + button`
 - `navigation + button`
-- `nav_direction` (alone or with `gesture` OR `pressure`, plus `button`)
-- `imu_acc + imu_gyro + emg`
-- `imu_acc + imu_gyro + emg + gesture`
-- `imu_acc + imu_gyro + emg + button`
+- `nav_direction`
+- `imu_acc + imu_gyro + snc`
+- `imu_acc + imu_gyro + snc + gesture`
+- `imu_acc + imu_gyro + snc + button`
 - `navigation + button + gesture`
+- `navigation + gesture`
+- `nav_direction + gesture`
+- `nav_direction + direct_pressure`
+- `direct_pressure`
+- `pinch_pressure`
 
 
 #### Cannot combine
 
 | Signals | Reason |
 |---------|--------|
-| `gesture`, `pressure` | Mutually exclusive analog vs discrete control — pick one interaction model |
-| `navigation`, `nav_direction` | Mutually exclusive motion modes — `navigation` is continuous pointer, `nav_direction` is discrete swipes |
-| `navigation`, `imu_acc` / `imu_gyro` / `emg` | The IMU+Biometric bundle is incompatible with `navigation` (different firmware targets; also bundle rule) |
-| `nav_direction`, `imu_acc` / `imu_gyro` / `emg` | Different motion modes cannot be combined; the IMU+Biometric bundle is incompatible with `nav_direction` |
+| `gesture`, `direct_pressure` / `pinch_pressure` | Mutually exclusive analog vs discrete control — pick one interaction model |
+| `direct_pressure`, `pinch_pressure` | Mutually exclusive pressure modes — pick one |
+| `navigation`, `nav_direction` | Mutually exclusive motion modes — `navigation` is continuous pointer, `nav_direction` is a swipe-direction stream (one action per swipe) |
+| `navigation`, `imu_acc` / `imu_gyro` / `snc` | The IMU+Biometric bundle is incompatible with `navigation` (different firmware targets; also bundle rule) |
+| `nav_direction`, `imu_acc` / `imu_gyro` / `snc` | Different motion modes cannot be combined; the IMU+Biometric bundle is incompatible with `nav_direction` |
 
 ---
 
@@ -1565,9 +1705,10 @@ keywords appear.
 |--------|----------|
 | `gesture` | tap, click, trigger, action, button press, drum, hit, select |
 | `button` | hold, press and hold, drag, push-to-talk, sprint, charge |
-| `pressure` | slide, volume, size, intensity, throttle, opacity, brush, zoom, analog |
+| `direct_pressure` (default) | pressure, slide, volume, size, intensity, throttle, opacity, brush, zoom, analog |
+| `pinch_pressure` (grab-and-hold only) | pinch, squeeze, pinch and hold, tap then squeeze, grab and scale, pinch-to-zoom, hold to charge |
 | `navigation` | move, up/down, left/right, steer, cursor, pan, scroll, direction, arrow |
-| `imu_acc + imu_gyro + emg` (bundled) | tilt, orientation, angle, rotate, 3D, balance, level, muscle, EMG, biometric, fatigue, nerve |
+| `imu_acc + imu_gyro + snc` (bundled) | tilt, orientation, angle, rotate, 3D, balance, level, muscle, EMG, biometric, fatigue, nerve |
 
 #### `nav_direction` cues (Direction motion mode)
 
@@ -1586,19 +1727,19 @@ scrolling), prefer Pointer mode (`navigation`).
 
 #### Bundling rule (mandatory)
 
-If any one of `imu_acc`, `imu_gyro`, `emg` matches, subscribe to all three.
+If any one of `imu_acc`, `imu_gyro`, `snc` (EMG) matches, subscribe to all three.
 
 #### Creative complement (optional)
 
 When the concept maps cleanly to one signal, you MAY propose **one** complementary
 signal — one sentence, no more. Honor the forbidden-proposals list:
 
-- Never propose `pressure` to complement `gesture` — mutually exclusive.
-- Never propose `gesture` to complement `pressure` — mutually exclusive.
-- Never propose `emg` alone — it must always come with `imu_acc` and `imu_gyro`.
+- Never propose a pressure mode to complement `gesture` — mutually exclusive.
+- Never propose `gesture` to complement `direct_pressure` / `pinch_pressure` — mutually exclusive.
+- Never propose `snc` (EMG) alone — it must always come with `imu_acc` and `imu_gyro`.
 
 Examples of valid proposals: drum kit (`gesture`) → "Button hold could
-sustain a note"; drawing app (`pressure`) → "Button could toggle between
+sustain a note"; drawing app (`direct_pressure`) → "Button could toggle between
 draw and erase mode"; racing (`navigation`) → "Button for boost".
 
 ---
@@ -2061,12 +2202,12 @@ Keep the entire control set on one row when possible.
 |--------|-----------------|
 | `gesture` | `Tap`, `2Tap`, `Twist`, `2Twist` |
 | `button` | `Press`, `Release` (Press = `mousedown`; Release = `mouseup` so hold works) |
-| `pressure` | Range slider `0–100` with live value label, OR two buttons `−10` / `+10` |
+| `direct_pressure` / `pinch_pressure` (whichever one is subscribed) | Range slider `0–100` with live value label, OR two buttons `−10` / `+10` |
 | `navigation` | `↑`, `↓`, `←`, `→` (each emits one delta event of ±3) |
 | `nav_direction` | `↑`, `↓`, `←`, `→`, `Roll L`, `Roll R` (subset by handlers) |
 | `imu_acc` | `Tilt X+`, `Tilt X−`, `Tilt Y+`, `Tilt Y−` (5-frame burst at ±2 m/s²) |
 | `imu_gyro` | `Rot X+`, `Rot X−`, `Rot Y+`, `Rot Y−` (5-frame burst at ±10 deg/s) |
-| `emg` | `Spike` (burst of elevated samples on all 3 channels) |
+| `snc` (`SIGNAL_EMG`, labelled "EMG") | `Spike` (burst of elevated samples on all 3 channels) |
 
 
 #### Contextual rendering rule (mandatory)
@@ -2099,7 +2240,8 @@ function simGesture(type) {
 }
 
 function simPressure(value) {
-  mudra.emitSynthetic({ type: 'pressure', data: { value, normalized: value / 100, timestamp: Date.now() } });
+  // emit under the pressure mode the app subscribes to — 'direct_pressure' (default) or 'pinch_pressure'
+  mudra.emitSynthetic({ type: 'direct_pressure', data: { value, normalized: value / 100, timestamp: Date.now() } });
 }
 
 function simNav(dx, dy) {
@@ -2107,7 +2249,8 @@ function simNav(dx, dy) {
 }
 
 function simNavDirection(direction) {
-  mudra.emitSynthetic({ type: 'nav_direction', data: { direction, timestamp: Date.now() } });
+  // one whole swipe (burst + 'None'), so swipeFromFrame fires once and re-arms — see simSwipe
+  simSwipe(direction, (data) => mudra.emitSynthetic({ type: 'nav_direction', data }));
 }
 ```
 
@@ -2129,18 +2272,18 @@ listeners don't double-fire.
 | `T` | `gesture` | twist |
 | `Shift+T` | `gesture` | double_twist |
 | `Shift` keydown / keyup | `button` | press / release |
-| `[` | `pressure` | value −= 10 (clamp 0) |
-| `]` | `pressure` | value += 10 (clamp 100) |
+| `[` | `direct_pressure` / `pinch_pressure` | value −= 10 (clamp 0) |
+| `]` | `direct_pressure` / `pinch_pressure` | value += 10 (clamp 100) |
 | `I` | `navigation` | `delta_y += 3` (up) |
 | `K` | `navigation` | `delta_y -= 3` (down) |
 | `J` | `navigation` | `delta_x -= 3` (left) |
 | `L` | `navigation` | `delta_x += 3` (right) |
-| `ArrowUp` | `nav_direction` | `Up` — **only** if Direction motion mode |
-| `ArrowDown` | `nav_direction` | `Down` — Direction mode only |
-| `ArrowLeft` | `nav_direction` | `Left` — Direction mode only |
-| `ArrowRight` | `nav_direction` | `Right` — Direction mode only |
-| `Shift+ArrowLeft` | `nav_direction` | `Roll Left` — Direction mode only, if handled |
-| `Shift+ArrowRight` | `nav_direction` | `Roll Right` — Direction mode only, if handled |
+| `ArrowUp` | `nav_direction` | one `Up` swipe (`simNavDirection`) — **only** if Direction motion mode |
+| `ArrowDown` | `nav_direction` | one `Down` swipe (`simNavDirection`) — Direction mode only |
+| `ArrowLeft` | `nav_direction` | one `Left` swipe (`simNavDirection`) — Direction mode only |
+| `ArrowRight` | `nav_direction` | one `Right` swipe (`simNavDirection`) — Direction mode only |
+| `Shift+ArrowLeft` | `nav_direction` | one `Roll Left` swipe (`simNavDirection`) — Direction mode only, if handled |
+| `Shift+ArrowRight` | `nav_direction` | one `Roll Right` swipe (`simNavDirection`) — Direction mode only, if handled |
 | `U` | `imu_acc` | tilt X+ burst |
 | `O` | `imu_acc` | tilt X− burst |
 | `M` | `imu_gyro` | rot Y+ burst |
@@ -2713,7 +2856,7 @@ failing items to the user; do not deliver.
 
 Ask **exactly one** disambiguation question when — and only when — the
 user's prompt maps cleanly to two **incompatible** signal groups (e.g.,
-both `gesture` and `pressure`; both directional motion and the IMU+Biometric
+both `gesture` and a pressure mode; both directional motion and the IMU+Biometric
 bundle). In every other case, pick smart defaults and proceed without
 questions.
 
@@ -2733,9 +2876,9 @@ ask a second question in the same turn.
 
 #### Examples of legitimate disambiguation prompts
 
-- *"Pinch to fire and squeeze to charge"* — `gesture` (tap) + `pressure`
+- *"Pinch to fire and squeeze to charge"* — `gesture` (tap) + `pinch_pressure`
   are mutually exclusive. Ask: "discrete pinches (gesture) or analog
-  squeeze (pressure)?"
+  squeeze (pinch_pressure)?"
 - *"Swipe to navigate and tilt to look around"* — `nav_direction`
   (Direction) + IMU+Biometric bundle are mutually exclusive. Ask:
   "discrete swipes (Direction) or continuous tilt (IMU+Biometric)?"
@@ -2762,7 +2905,7 @@ more than three lines, in this shape:
 ```
 Suggested filename: <concept-name>.html
 template: <id> · motion: <pointer|direction|imu|none> · signals: <comma-separated subscribed signals>
-<optional one-sentence note when bundling forced extras, e.g., "Subscribed the full IMU+Biometric bundle because imu_acc, imu_gyro, and emg are inseparable.">
+<optional one-sentence note when bundling forced extras, e.g., "Subscribed the full IMU+Biometric bundle because imu_acc, imu_gyro, and snc (EMG) are inseparable.">
 ```
 
 - `<concept-name>` is short kebab-case derived from the concept (e.g.,
@@ -2783,7 +2926,7 @@ template: <id> · motion: <pointer|direction|imu|none> · signals: <comma-separa
 **Inferred properties**:
 
 - Motion mode: `imu` (the "tilt to aim" cue maps to IMU+Biometric bundle).
-- Subscribed signals: `imu_acc`, `imu_gyro`, `emg` (inseparable bundle),
+- Subscribed signals: `imu_acc`, `imu_gyro`, `snc` (EMG; inseparable bundle),
   `gesture` (for the tap-to-shoot).
 - Approach: start from the Canonical XR Blocks Scaffold above, fill it
   per the per-concept checklist (motion mode, palette, onboarding, sim
@@ -2794,7 +2937,7 @@ template: <id> · motion: <pointer|direction|imu|none> · signals: <comma-separa
   red), `--card: #1f2a1f`, `--text: #f0e5d0`, `--text-secondary: #a0a890`,
   `--success: #6ad57b`, `--warning: #f5c45e`, `--error: #e94e3d`.
 - Contextual sim panel: only `Tilt X+` / `Tilt X−` (for `imu_acc` aiming)
-  + `Spike` (for `emg` charge sense, if used) + `Tap` (for `gesture`).
+  + `Spike` (for EMG charge sense, if used) + `Tap` (for `gesture`).
   Omit Y-axis tilt, omit twist gestures since handlers don't use them.
 - Keyboard map (subset): `U`/`O` for tilt X+/X−, `Space` for tap. Arrow
   keys NOT bound (motion mode is `imu`, not Direction).
@@ -2812,8 +2955,8 @@ template: <id> · motion: <pointer|direction|imu|none> · signals: <comma-separa
 
 ```
 Suggested filename: vr-archery-range.html
-motion: imu · signals: imu_acc, imu_gyro, emg, gesture
-Subscribed the full IMU+Biometric bundle because imu_acc, imu_gyro, and emg are inseparable.
+motion: imu · signals: imu_acc, imu_gyro, snc, gesture
+Subscribed the full IMU+Biometric bundle because imu_acc, imu_gyro, and snc (EMG) are inseparable.
 ```
 
 The HTML artifact itself is the standard scaffold structure: canonical

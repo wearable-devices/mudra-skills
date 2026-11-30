@@ -685,7 +685,7 @@
         ws.onopen = () => {
           setStatus(true, "Connected to Mudra Link");
           // Subscribe to pressure (analog jet control)
-          send({ command: "subscribe", signal: "pressure" });
+          send({ command: "subscribe", signal: "direct_pressure" });   // default mode: continuous jet control
         };
 
         ws.onmessage = (event) => {
@@ -698,7 +698,7 @@
             return;
           }
 
-          if (msg.type === "pressure" && msg.data) {
+          if (msg.type === "direct_pressure" && msg.data) {
             handlePressure(msg.data);
           }
         };

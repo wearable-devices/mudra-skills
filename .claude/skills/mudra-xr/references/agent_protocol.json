@@ -135,7 +135,7 @@
         "card swipe",
         "flick"
       ],
-      "emg": [
+      "snc": [
         "muscle",
         "EMG",
         "biometric",
@@ -285,7 +285,7 @@
         "Each sample is a unit quaternion (w² + x² + y² + z² ≈ 1.0). Scattered norms mean you are reading at the wrong depth.",
         "three.js argument order differs: new THREE.Quaternion(x, y, z, w)",
         "Prefer object.quaternion.slerp(incoming, 0.2) over a hard set, to absorb packet jitter",
-        "Standalone signal. NOT part of the imu_acc + imu_gyro + emg bundle and exempt from the Pointer/Direction/IMU motion-mode XOR — it combines with navigation and nav_direction."
+        "Standalone signal. NOT part of the imu_acc + imu_gyro + snc bundle and exempt from the Pointer/Direction/IMU motion-mode XOR — it combines with navigation and nav_direction."
       ]
     },
     "imu_acc": {
@@ -369,7 +369,7 @@
       ]
     },
     "nav_direction": {
-      "description": "Discrete directional gestures (Direction mode)",
+      "description": "Directional wrist swipes, streamed continuously at ~100 Hz (Direction mode) — debounce with swipeFromFrame",
       "use_for": "Swipe-like navigation, spatial menus, card flicks",
       "examples": [
         "Menu next/prev",
@@ -385,14 +385,31 @@
         },
         "timestamp": 1234567890
       },
+      "debounce": {
+        "required": true,
+        "function": "swipeFromFrame",
+        "lock_ms": 400,
+        "rearm_none_ms": 150
+      },
       "notes": [
+        "Streams at ~100 Hz while subscribed: direction is 'None' at rest, and one swipe is a ~300 ms burst of ~30 frames carrying the same direction, followed by 'None'",
+        "Not discrete — never act per frame. Every app that subscribes to nav_direction MUST route every frame through swipeFromFrame(data) (prompt.md, 'Required pattern — debounce nav_direction'): it fires on the first non-None frame of a swipe, ignores everything for SWIPE_LOCK_MS (400), and re-arms only after 'None' has held for SWIPE_REARM_MS (150), timed by data.timestamp. One action per swipe.",
+        "Simulated swipes (sim panel, keyboard, mocks) stream the same way: the direction burst plus trailing 'None' frames (simSwipe), so swipeFromFrame can re-arm",
         "Directions: None, Right, Left, Up, Down, Roll Left, Roll Right",
         "Includes reverse variants",
         "Direction mode only — cannot combine with navigation, button, or IMU"
       ]
     },
-    "emg": {
-      "description": "Muscle activity (EMG) — 3 de-interleaved channels",
+    "snc": {
+      "display_name": "EMG",
+      "aliases": [
+        "emg",
+        "EMG",
+        "SNC",
+        "muscle signal",
+        "raw signal"
+      ],
+      "description": "Muscle activity (EMG) — 3 de-interleaved channels. Wire name is snc — subscribe with 'snc', frames arrive as type 'snc'; show it to users as 'EMG'.",
       "use_for": "Advanced biometrics, custom gesture primitives",
       "examples": [
         "Biometric overlay",
@@ -400,7 +417,7 @@
         "Custom pattern recognition"
       ],
       "data_format": {
-        "type": "emg",
+        "type": "snc",
         "data": {
           "values": [
             [
@@ -426,7 +443,8 @@
         "timestamp": 1234567890
       },
       "notes": [
-        "EMG refers to the muscle/nerve conductance signal",
+        "SNC (Sensorized Neuromusculature Complex) is the wire name for the EMG signal",
+        "Subscribe with 'snc' (never 'emg'); generated code uses const SIGNAL_EMG = 'snc'; // shown to users as EMG",
         "values is an array of 3 channel arrays: [[ch1], [ch2], [ch3]]",
         "Each channel array contains a batch of samples per message (size varies)",
         "Channels = ulnar, median, radial nerve sensors",
@@ -479,13 +497,13 @@
         "signals": [
           "nav_direction"
         ],
-        "description": "Discrete directional gestures (Right, Left, Up, Down, Roll Left, Roll Right)"
+        "description": "Directional swipes (Right, Left, Up, Down, Roll Left, Roll Right), streamed at ~100 Hz — one action per swipe via swipeFromFrame"
       },
       "imu_biometric_mode": {
         "signals": [
           "imu_acc",
           "imu_gyro",
-          "emg"
+          "snc"
         ],
         "description": "Inseparable bundle. Subscribing to any one requires all three."
       }
@@ -495,7 +513,7 @@
       "direct_pressure XOR pinch_pressure (exactly one pressure signal per app — they are mutually exclusive)",
       "navigation XOR nav_direction (never both)",
       "(navigation OR nav_direction) XOR imu_biometric_mode (never combine pointer/direction with the IMU+Biometric bundle)",
-      "imu_acc, imu_gyro, emg are bundled — partial subscriptions are forbidden",
+      "imu_acc, imu_gyro, snc are bundled — partial subscriptions are forbidden",
       "imu_quaternion is exempt from every rule above — it is standalone and combines with anything"
     ],
     "can_combine": [
@@ -543,7 +561,7 @@
       {
         "signals": [
           "navigation",
-          "emg"
+          "snc"
         ],
         "reason": "Pointer mode cannot combine with the IMU+Biometric bundle"
       },
@@ -564,7 +582,7 @@
       {
         "signals": [
           "nav_direction",
-          "emg"
+          "snc"
         ],
         "reason": "Direction mode cannot combine with the IMU+Biometric bundle"
       },
@@ -573,7 +591,7 @@
           "navigation",
           "nav_direction"
         ],
-        "reason": "Same physical hand movement - use pointer mode (navigation+button) for continuous control OR direction mode (nav_direction) for discrete gestures, not both"
+        "reason": "Same physical hand movement - use pointer mode (navigation+button) for continuous control OR direction mode (nav_direction) for swipes (one action per swipe), not both"
       },
       {
         "signals": [
@@ -583,7 +601,7 @@
         "reason": "Button is part of pointer mode - cannot mix with direction mode"
       }
     ],
-    "guidance": "Three mutually exclusive motion groups: (1) Pointer mode: navigation+button for continuous cursor/drag/pan, (2) Direction mode: nav_direction for discrete swipe-like gestures, (3) IMU+Biometric mode: imu_acc+imu_gyro+emg as an inseparable bundle for shake/acceleration/biometrics. Pick ONE per app. gesture XOR pressure, and direct_pressure XOR pinch_pressure; button combines freely (subject to mode rules). Hand Orientation (imu_quaternion) is a FOURTH, non-exclusive option that sits outside this scheme — if the app needs aiming or 1:1 rotation, add imu_quaternion to whichever motion mode you picked rather than treating it as a conflict. imu_quaternion: Requires firmware 6.0.12.11 and above. direct_pressure: Requires firmware 6.0.12.11 and above. pinch_pressure works on older firmware."
+    "guidance": "Three mutually exclusive motion groups: (1) Pointer mode: navigation+button for continuous cursor/drag/pan, (2) Direction mode: nav_direction for swipes — a ~100 Hz stream debounced with swipeFromFrame, one action per swipe, (3) IMU+Biometric mode: imu_acc+imu_gyro+snc as an inseparable bundle for shake/acceleration/biometrics. Pick ONE per app. gesture XOR pressure, and direct_pressure XOR pinch_pressure; button combines freely (subject to mode rules). Hand Orientation (imu_quaternion) is a FOURTH, non-exclusive option that sits outside this scheme — if the app needs aiming or 1:1 rotation, add imu_quaternion to whichever motion mode you picked rather than treating it as a conflict. imu_quaternion: Requires firmware 6.0.12.11 and above. direct_pressure: Requires firmware 6.0.12.11 and above. pinch_pressure works on older firmware."
   },
   "websocket_api": {
     "url": "ws://127.0.0.1:8766",
@@ -689,6 +707,11 @@
     },
     "common_mistakes": [
       {
+        "wrong": "Acting on every nav_direction frame — mudra.on('nav_direction', d => step(d.direction))",
+        "correct": "const swipe = swipeFromFrame(data); if (swipe) onSwipe(swipe);",
+        "reason": "nav_direction streams at ~100 Hz and one swipe is a ~300 ms burst of ~30 identical frames, so a per-frame handler fires ~30 times per swipe. swipeFromFrame fires once per swipe and re-arms after 'None' holds for 150 ms."
+      },
+      {
         "wrong": "new WebSocket('ws://127.0.0.1:8766')",
         "correct": "new MudraClient('ws://127.0.0.1:8766')",
         "reason": "Raw WebSocket has no mock fallback; MudraClient handles real + simulated paths transparently"
@@ -697,6 +720,11 @@
         "wrong": "{command: 'subscribe', signals: ['gesture', 'navigation']}",
         "correct": "Send separate subscribe commands — one per signal",
         "reason": "Parameter is 'signal' (singular), not 'signals'"
+      },
+      {
+        "wrong": "{command: 'subscribe', signal: 'emg'} or msg.type === 'emg'",
+        "correct": "const SIGNAL_EMG = 'snc'; // shown to users as EMG — then subscribe with SIGNAL_EMG and match msg.type === SIGNAL_EMG",
+        "reason": "EMG is the display name only. The wire name is snc: the server rejects 'emg' as invalid_signal and frames arrive as type 'snc', so an 'emg' handler never fires."
       },
       {
         "wrong": "{command: 'subscribe', signal: 'pressure'}",
@@ -709,7 +737,7 @@
         "reason": "imu_quaternion values is a LIST of [w,x,y,z] samples, one nesting level deeper than imu_acc / imu_gyro. Read flat, you get whole samples where components belong and the rotation is nonsense."
       },
       {
-        "wrong": "Subscribing to imu_acc + imu_gyro + emg to derive where the hand is pointing",
+        "wrong": "Subscribing to imu_acc + imu_gyro + snc to derive where the hand is pointing",
         "correct": "Subscribe to imu_quaternion alone",
         "reason": "imu_quaternion is already fused and drift-free, and unlike the bundle it can coexist with navigation / nav_direction — so it does not force a motion-mode choice on the app."
       },
@@ -729,8 +757,8 @@
         "reason": "The Link service accepts socket connections even when no Mudra Band is paired — ws.onopen does NOT prove the band is on the user's wrist"
       },
       {
-        "wrong": "Subscribing to emg alone, or imu_acc+imu_gyro without emg",
-        "correct": "Subscribe to imu_acc, imu_gyro, AND emg together as the IMU+Biometric bundle",
+        "wrong": "Subscribing to snc alone, or imu_acc+imu_gyro without snc",
+        "correct": "Subscribe to imu_acc, imu_gyro, AND snc together as the IMU+Biometric bundle",
         "reason": "These three signals are an inseparable bundle"
       },
       {
@@ -906,29 +934,30 @@
       ]
     },
     "direction_mode_menu": {
-      "description": "Discrete spatial menu navigated by nav_direction",
+      "description": "Spatial menu stepped by nav_direction swipes",
       "signals": [
         "nav_direction"
       ],
       "implementation": [
         "Hold menuIndex and items array",
+        "Route every nav_direction frame through swipeFromFrame(data); act only on the direction it returns (one step per swipe)",
         "Up/Down: ±1 with clamp",
         "Right: selectItem(menuIndex); Left: goBack()",
         "Highlight current item via scale/color pulse"
       ]
     },
     "imu_biometric_orientation": {
-      "description": "Tilt/rotate a 3D object with hand orientation; optionally surface biometric/EMG via emg",
+      "description": "Tilt/rotate a 3D object with hand orientation; optionally surface biometric/EMG via snc",
       "signals": [
         "imu_acc",
         "imu_gyro",
-        "emg"
+        "snc"
       ],
       "bundle_rule": "ALWAYS subscribe to all three together — never partially",
       "implementation": [
         "Use imu_acc for absolute tilt (normalize by gravity Z ≈ 9.81)",
         "Use imu_gyro for rotation speed (integrate over time)",
-        "Maintain 3 rolling buffers (one per emg channel), 500 samples each",
+        "Maintain 3 rolling buffers (one per EMG channel), 500 samples each",
         "Clamp rotations and apply low-pass filter to reduce noise"
       ]
     },
@@ -965,7 +994,7 @@
     },
     "emg_time_series": {
       "description": "EMG visualization, muscle-activity overlays",
-      "signal": "emg",
+      "signal": "snc",
       "implementation": [
         "Maintain 3 rolling buffers (one per channel), 500 samples each",
         "On each message: buf.push(...ch); trim: if (buf.length > 500) buf.splice(0, buf.length - 500)",
@@ -979,7 +1008,7 @@
       "guidance": "Explain the hardware limitation and recommend the better-fitting single mode. Navigation for directional/cursor movement, IMU for orientation/tilt."
     },
     "pointer_vs_direction_conflict": {
-      "scenario": "User wants both continuous pointer (navigation+button) and discrete directional gestures (nav_direction)",
+      "scenario": "User wants both continuous pointer (navigation+button) and directional swipes (nav_direction)",
       "guidance": "These use the same physical hand movement. Recommend pointer mode for cursor/drag apps, direction mode for swipe/menu apps. Cannot use both."
     },
     "device_not_connected": {

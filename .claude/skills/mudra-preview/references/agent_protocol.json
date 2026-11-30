@@ -43,8 +43,9 @@
       "Don't run through a fixed question list",
       "Don't ask about platform unless user mentioned a non-HTML target",
       "Only ask when there's genuine ambiguity (e.g., navigation vs IMU/EMG bundle conflict)",
-      "Never combine incompatible signals: gesture+pressure, navigation+nav_direction, navigation+(imu_acc/imu_gyro/emg), nav_direction+(imu_acc/imu_gyro/emg)",
-      "Always subscribe to imu_acc + imu_gyro + emg together — they form an inseparable bundle",
+      "Never combine incompatible signals: gesture+pressure, navigation+nav_direction, navigation+(imu_acc/imu_gyro/snc), nav_direction+(imu_acc/imu_gyro/snc)",
+      "Always subscribe to imu_acc + imu_gyro + snc together — they form an inseparable bundle",
+      "The EMG signal's wire name is snc: subscribe with 'snc', frames arrive as type 'snc', UI text says 'EMG'. Never send 'emg' — it is not a signal name. Generated code defines const SIGNAL_EMG = 'snc'; // shown to users as EMG — and uses SIGNAL_EMG everywhere",
       "Always use the Mudra dark theme unless user specifies otherwise",
       "Always include a way to test without the physical device"
     ]
@@ -116,7 +117,7 @@
         "direction",
         "arrow"
       ],
-      "imu_acc+imu_gyro+emg": [
+      "imu_acc+imu_gyro+snc": [
         "tilt",
         "orientation",
         "angle",
@@ -131,7 +132,7 @@
         "nerve"
       ]
     },
-    "bundling_rule": "imu_acc, imu_gyro, and emg always come together as a single group. If the user wants any one of them, subscribe to all three. imu_quaternion is NOT part of that bundle — it is independently subscribable and combines freely. imu_quaternion: Requires firmware 6.0.12.11 and above. direct_pressure: Requires firmware 6.0.12.11 and above. pinch_pressure works on older firmware.",
+    "bundling_rule": "imu_acc, imu_gyro, and snc (EMG) always come together as a single group. If the user wants any one of them, subscribe to all three. imu_quaternion is NOT part of that bundle — it is independently subscribable and combines freely. imu_quaternion: Requires firmware 6.0.12.11 and above. direct_pressure: Requires firmware 6.0.12.11 and above. pinch_pressure works on older firmware.",
     "pressure_mode_rule": "There is no signal called 'pressure' — that was the old name for pinch_pressure. Pick exactly one of direct_pressure or pinch_pressure. direct_pressure is the NEW continuous ungated stream (always on, no gating; default). Requires firmware 6.0.12.11 and above. pinch_pressure is the ORIGINAL tap-to-release filtered stream (values stream only between tap and release) and works on older firmware. Choose pinch_pressure only when the concept is explicitly about squeezing while a pinch/tap is held.",
     "when_ambiguous": "If the user's concept could use either navigation or the IMU/EMG bundle, ask which fits better. This is the main case where a question is warranted."
   },
@@ -159,8 +160,8 @@
         "proposal": "Navigation could add a seek scrubber."
       },
       {
-        "concept": "Biometrics dashboard (imu+emg)",
-        "proposal": "All three sensors (imu_acc, imu_gyro, emg) come together — button could trigger a snapshot."
+        "concept": "Biometrics dashboard (imu_acc + imu_gyro + snc)",
+        "proposal": "All three sensors (imu_acc, imu_gyro, snc) come together — button could trigger a snapshot."
       }
     ],
     "forbidden_proposals": [
@@ -168,7 +169,8 @@
       "Never propose gesture to complement direct_pressure or pinch_pressure — they are mutually exclusive",
       "Never propose direct_pressure and pinch_pressure together — they are mutually exclusive",
       "Never send 'pressure' as a signal name — it is not a valid signal and returns invalid_signal",
-      "Never propose emg alone — it must always come with imu_acc and imu_gyro",
+      "Never propose snc (EMG) alone — it must always come with imu_acc and imu_gyro",
+      "Never send 'emg' as a signal name — the EMG signal is subscribed as 'snc'",
       "Never propose battery as a subscribable signal — battery is read-only via get_status"
     ]
   },
@@ -328,7 +330,7 @@
         "Each sample is a unit quaternion: w² + x² + y² + z² ≈ 1.0. If your norms scatter away from 1, you are chunking the array wrong.",
         "Use the LAST sample in the packet for live display; use all samples if you need the full motion trace.",
         "Prefer this over integrating imu_gyro when you need absolute orientation — it does not drift.",
-        "Independently subscribable. NOT part of the imu_acc + imu_gyro + emg bundle, and it combines freely with navigation and nav_direction.",
+        "Independently subscribable. NOT part of the imu_acc + imu_gyro + snc bundle, and it combines freely with navigation and nav_direction.",
         "Rendering tip: feed [w, x, y, z] straight into a quaternion type (e.g. THREE.Quaternion(x, y, z, w) — note the argument order differs)."
       ]
     },
@@ -359,8 +361,8 @@
       ]
     },
     "nav_direction": {
-      "description": "Discrete directional wrist gestures",
-      "use_for": "Menu navigation, discrete swiping, page turning",
+      "description": "Directional wrist swipes, streamed continuously (~100 Hz) — debounce with swipeFromFrame",
+      "use_for": "Menu navigation, swiping, page turning — one action per swipe",
       "examples": [
         "Next/previous page",
         "Menu up/down",
@@ -374,14 +376,25 @@
         },
         "timestamp": 1234567890
       },
+      "debounce": {
+        "required": true,
+        "function": "swipeFromFrame",
+        "lock_ms": 400,
+        "rearm_none_ms": 150
+      },
       "notes": [
+        "Streams at ~100 Hz while subscribed: direction is 'None' at rest, and one swipe is a ~300 ms burst of ~30 frames carrying the same direction, followed by 'None'",
+        "Not discrete — never act per frame. Every app that subscribes to nav_direction MUST route every frame through swipeFromFrame(data) (prompt.md, 'Required pattern — debounce nav_direction'): it fires on the first non-None frame of a swipe, ignores everything for SWIPE_LOCK_MS (400), and re-arms only after 'None' has held for SWIPE_REARM_MS (150), timed by data.timestamp. One action per swipe.",
+        "Simulated swipes (sim panel, keyboard, mocks) stream the same way: the direction burst plus trailing 'None' frames (simSwipe), so swipeFromFrame can re-arm",
         "direction values: None, Right, Left, Up, Down, Roll Left, Roll Right",
         "Title-cased with spaces — e.g. 'Roll Left' not 'roll_left'",
         "Mutually exclusive with navigation (continuous) and the IMU+Biometric bundle"
       ]
     },
-    "emg": {
-      "description": "Muscle activity (EMG)",
+    "snc": {
+      "display_name": "EMG",
+      "aliases": ["emg", "EMG", "SNC", "muscle signal", "raw signal"],
+      "description": "Muscle activity (EMG). Wire name is snc — subscribe with 'snc', frames arrive as type 'snc'; show it to users as 'EMG'.",
       "use_for": "Advanced biometrics",
       "examples": [
         "Biometrics",
@@ -389,7 +402,7 @@
         "Custom gesture recognition"
       ],
       "data_format": {
-        "type": "emg",
+        "type": "snc",
         "data": {
           "values": [[0.1, -0.05, 0.2], [0.0, 0.1, -0.1], [0.05, 0.08, 0.0]],
           "frequency": 1000,
@@ -399,7 +412,8 @@
         "timestamp": 1234567890
       },
       "notes": [
-        "EMG (Sensorized Neuromusculature Complex) and EMG refer to the same signal",
+        "SNC (Sensorized Neuromusculature Complex) is the wire name for the EMG signal",
+        "Subscribe with 'snc' (never 'emg'); generated code uses const SIGNAL_EMG = 'snc'; // shown to users as EMG",
         "Values: array of 3 channel arrays [[ch1_samples], [ch2_samples], [ch3_samples]], floats -1 to 1",
         "High frequency (~1000 Hz)",
         "Data comes from 3 sensors: ulnar, median, and radial nerves"
@@ -440,17 +454,17 @@
       "analog": ["direct_pressure", "pinch_pressure"],
       "pointer_motion": ["navigation", "button"],
       "direction_motion": ["nav_direction"],
-      "imu_biometric": ["imu_acc", "imu_gyro", "emg"],
+      "imu_biometric": ["imu_acc", "imu_gyro", "snc"],
       "orientation": ["imu_quaternion"]
     },
     "bundling_rules": [
-      "imu_acc, imu_gyro, and emg are always subscribed together — using any one requires all three",
+      "imu_acc, imu_gyro, and snc are always subscribed together — using any one requires all three",
       "direct_pressure and pinch_pressure are mutually exclusive — exactly one pressure signal per app. direct_pressure: Requires firmware 6.0.12.11 and above. pinch_pressure works on older firmware.",
       "gesture and either pressure signal are mutually exclusive — never combine them",
       "imu_quaternion is standalone — it belongs to no bundle and combines freely with every other signal, including navigation and nav_direction. Requires firmware 6.0.12.11 and above.",
       "navigation and nav_direction are mutually exclusive — never combine them",
-      "The imu_biometric bundle (imu_acc + imu_gyro + emg) and navigation are mutually exclusive",
-      "The imu_biometric bundle (imu_acc + imu_gyro + emg) and nav_direction are mutually exclusive"
+      "The imu_biometric bundle (imu_acc + imu_gyro + snc) and navigation are mutually exclusive",
+      "The imu_biometric bundle (imu_acc + imu_gyro + snc) and nav_direction are mutually exclusive"
     ],
     "valid_combinations": [
       "gesture + button",
@@ -458,17 +472,22 @@
       "pinch_pressure + button",
       "navigation + button",
       "nav_direction",
-      "imu_acc + imu_gyro + emg",
-      "imu_acc + imu_gyro + emg + gesture",
-      "imu_acc + imu_gyro + emg + button",
+      "imu_acc + imu_gyro + snc",
+      "imu_acc + imu_gyro + snc + gesture",
+      "imu_acc + imu_gyro + snc + button",
       "navigation + button + gesture",
+      "navigation + gesture",
+      "nav_direction + gesture",
+      "nav_direction + direct_pressure",
+      "direct_pressure",
+      "pinch_pressure",
       "imu_quaternion",
       "imu_quaternion + gesture",
       "imu_quaternion + button",
       "imu_quaternion + navigation + button",
       "imu_quaternion + nav_direction",
       "imu_quaternion + direct_pressure",
-      "imu_quaternion + imu_acc + imu_gyro + emg"
+      "imu_quaternion + imu_acc + imu_gyro + snc"
     ],
     "cannot_combine": [
       {
@@ -485,7 +504,7 @@
       },
       {
         "signals": ["navigation", "nav_direction"],
-        "reason": "Mutually exclusive motion modes — navigation is continuous pointer, nav_direction is discrete swipes"
+        "reason": "Mutually exclusive motion modes — navigation is continuous pointer deltas, nav_direction is a swipe-direction stream (one action per swipe)"
       },
       {
         "signals": ["navigation", "imu_acc"],
@@ -496,8 +515,8 @@
         "reason": "Different firmware targets - hardware limitation; imu_gyro belongs to the imu_biometric bundle which is incompatible with navigation"
       },
       {
-        "signals": ["navigation", "emg"],
-        "reason": "The imu_biometric bundle (imu_acc + imu_gyro + emg) is incompatible with navigation"
+        "signals": ["navigation", "snc"],
+        "reason": "The imu_biometric bundle (imu_acc + imu_gyro + snc) is incompatible with navigation"
       },
       {
         "signals": ["nav_direction", "imu_acc"],
@@ -508,11 +527,11 @@
         "reason": "Different motion modes cannot be combined"
       },
       {
-        "signals": ["nav_direction", "emg"],
-        "reason": "The imu_biometric bundle (imu_acc + imu_gyro + emg) is incompatible with nav_direction"
+        "signals": ["nav_direction", "snc"],
+        "reason": "The imu_biometric bundle (imu_acc + imu_gyro + snc) is incompatible with nav_direction"
       }
     ],
-    "guidance": "If a user's concept needs both directional movement and biometrics, explain the conflict and recommend which fits better. If they want any of imu_acc, imu_gyro, or emg, subscribe to all three. Note that pure orientation is NOT a conflict case any more — if the user only needs to know which way the hand is pointing, use imu_quaternion, which combines with navigation and nav_direction and does not pull in the biometric bundle. imu_quaternion: Requires firmware 6.0.12.11 and above. direct_pressure: Requires firmware 6.0.12.11 and above. pinch_pressure works on older firmware."
+    "guidance": "If a user's concept needs both directional movement and biometrics, explain the conflict and recommend which fits better. If they want any of imu_acc, imu_gyro, or snc, subscribe to all three. Note that pure orientation is NOT a conflict case any more — if the user only needs to know which way the hand is pointing, use imu_quaternion, which combines with navigation and nav_direction and does not pull in the biometric bundle. imu_quaternion: Requires firmware 6.0.12.11 and above. direct_pressure: Requires firmware 6.0.12.11 and above. pinch_pressure works on older firmware."
   },
   "websocket_api": {
     "url": "ws://127.0.0.1:8766",
@@ -556,7 +575,7 @@
               "firmware_config": { "target": "string|null", "active": "boolean" }
             },
             "subscriptions": {
-              "emg": "boolean",
+              "snc": "boolean",
               "imu_acc": "boolean",
               "imu_gyro": "boolean",
               "imu_quaternion": "boolean",
@@ -642,9 +661,19 @@
     },
     "common_mistakes": [
       {
+        "wrong": "Acting on every nav_direction frame — msg.type === 'nav_direction' → step(msg.data.direction)",
+        "correct": "const swipe = swipeFromFrame(msg.data); if (swipe) onSwipe(swipe);",
+        "reason": "nav_direction streams at ~100 Hz and one swipe is a ~300 ms burst of ~30 identical frames, so a per-frame handler fires ~30 times per swipe. swipeFromFrame fires once per swipe and re-arms after 'None' holds for 150 ms."
+      },
+      {
         "wrong": "{command: 'subscribe', signal: 'pressure'}",
         "correct": "Subscribe to 'direct_pressure' (default) or 'pinch_pressure' — never both.",
         "reason": "'pressure' is the old name for pinch_pressure and is no longer a valid signal. The original tap-to-release stream is pinch_pressure; direct_pressure is a new continuous ungated stream. The server returns error: invalid_signal, and the app silently receives nothing."
+      },
+      {
+        "wrong": "{command: 'subscribe', signal: 'emg'} or msg.type === 'emg'",
+        "correct": "const SIGNAL_EMG = 'snc'; // shown to users as EMG — then {command: 'subscribe', signal: SIGNAL_EMG} and msg.type === SIGNAL_EMG",
+        "reason": "EMG is the display name only. The wire name is snc: the server rejects 'emg' as invalid_signal and frames arrive as type 'snc', so an 'emg' handler never fires."
       },
       {
         "wrong": "Listening for msg.type === 'pressure'",
@@ -657,7 +686,7 @@
         "reason": "imu_quaternion nests one level deeper than imu_acc / imu_gyro. Reading it flat gives you the first component of the first four samples — the norm will not be 1 and the rotation will be nonsense."
       },
       {
-        "wrong": "Subscribing to imu_acc + imu_gyro + emg just to get hand orientation",
+        "wrong": "Subscribing to imu_acc + imu_gyro + snc just to get hand orientation",
         "correct": "Subscribe to imu_quaternion alone.",
         "reason": "imu_quaternion gives absolute, drift-free orientation without pulling in the biometric bundle — and unlike that bundle, it can coexist with navigation and nav_direction."
       },
@@ -821,7 +850,7 @@
   "edge_cases": {
     "incompatible_signals": {
       "scenario": "User wants navigation + IMU/EMG together",
-      "guidance": "Explain the conflict: navigation and the IMU/EMG bundle (imu_acc + imu_gyro + emg) are mutually exclusive. Recommend the better fit: navigation for directional movement/cursor, IMU+EMG for orientation/biometrics."
+      "guidance": "Explain the conflict: navigation and the IMU/EMG bundle (imu_acc + imu_gyro + snc) are mutually exclusive. Recommend the better fit: navigation for directional movement/cursor, IMU+EMG for orientation/biometrics."
     },
     "gesture_pressure_conflict": {
       "scenario": "User wants both gesture and a pressure signal",
@@ -833,11 +862,11 @@
     },
     "orientation_request": {
       "scenario": "User wants tilt, rotation, aiming, or 'which way my hand is pointing'",
-      "guidance": "Use imu_quaternion. It is absolute, drift-free, needs no sensor fusion on your side, and — unlike the imu_acc + imu_gyro + emg bundle — combines freely with navigation and nav_direction. Requires firmware 6.0.12.11 and above. Reach for the raw IMU bundle only when the user actually wants acceleration, shake detection, or biometrics."
+      "guidance": "Use imu_quaternion. It is absolute, drift-free, needs no sensor fusion on your side, and — unlike the imu_acc + imu_gyro + snc bundle — combines freely with navigation and nav_direction. Requires firmware 6.0.12.11 and above. Reach for the raw IMU bundle only when the user actually wants acceleration, shake detection, or biometrics."
     },
     "partial_imu_request": {
-      "scenario": "User asks for only imu_acc OR only imu_gyro OR only emg",
-      "guidance": "Subscribe to all three (imu_acc + imu_gyro + emg) regardless — they form an inseparable bundle. Mention this to the user so they understand the full signal set available."
+      "scenario": "User asks for only imu_acc OR only imu_gyro OR only EMG (snc)",
+      "guidance": "Subscribe to all three (imu_acc + imu_gyro + snc) regardless — they form an inseparable bundle. Mention this to the user so they understand the full signal set available."
     },
     "device_not_connected": {
       "scenario": "WebSocket is open but band is not paired (device.firmware and device.serial_number are null)",

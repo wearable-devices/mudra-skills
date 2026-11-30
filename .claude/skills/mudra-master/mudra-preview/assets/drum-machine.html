@@ -320,6 +320,9 @@ class MudraWebSocket {
     if (!this._useMock) { this._ws.send(raw); return; }
     const cmd = JSON.parse(raw);
     if (cmd.command === 'subscribe') this._subscriptions.add(cmd.signal);
+    if (cmd.command === 'get_status') {
+      this._emit({ type: 'status', data: { device: { name: 'Mudra Band (simulated)', firmware: 'sim', serial_number: 1, hand: 'RIGHT', state: 'connected' } }, timestamp: Date.now() });
+    }
     if (cmd.command === 'trigger_gesture') {
       this._emit({ type: 'gesture', data: { type: cmd.data.type, confidence: 0.99, timestamp: Date.now() }, timestamp: Date.now() });
     }
@@ -328,7 +331,6 @@ class MudraWebSocket {
     this._useMock = true;
     setTimeout(() => {
       this._trigger('open', {});
-      this._emit({ type: 'connection_status', data: { status: 'connected', message: 'Mudra Link ready (simulated)' }, timestamp: Date.now() });
     }, 100);
     // Gesture: every 4s (slowed down so it's not distracting)
     this._timers.push(setInterval(() => {
@@ -337,21 +339,21 @@ class MudraWebSocket {
       const type = types[Math.floor(Math.random() * types.length)];
       this._emit({ type: 'gesture', data: { type, confidence: 0.95, timestamp: Date.now() }, timestamp: Date.now() });
     }, 4000));
-    // Pressure: sine wave at 20 Hz
-    let t = 0;
-    this._timers.push(setInterval(() => {
-      if (!this._subscriptions.has('pressure')) return;
-      t += 0.05;
-      const norm = (Math.sin(t) + 1) / 2;
-      this._emit({ type: 'pressure', data: { value: Math.round(norm * 100), normalized: norm, timestamp: Date.now() }, timestamp: Date.now() });
-    }, 50));
-    // nav_direction: every 2.5s
+    // nav_direction streams at ~100 Hz like the band: 'None' at rest, and every 2.5 s
+    // a ~300 ms burst of one direction (one swipe). Apps debounce it with swipeFromFrame.
+    let mockSwipeDir = 'None', mockSwipeEnd = 0, mockNextSwipe = Date.now() + 2500;
     this._timers.push(setInterval(() => {
       if (!this._subscriptions.has('nav_direction')) return;
-      const dirs = ['Right', 'Left', 'Up', 'Down'];
-      const direction = dirs[Math.floor(Math.random() * dirs.length)];
-      this._emit({ type: 'nav_direction', data: { direction, timestamp: Date.now() }, timestamp: Date.now() });
-    }, 2500));
+      const now = Date.now();
+      if (now >= mockNextSwipe) {
+        const dirs = ['Right', 'Left', 'Up', 'Down'];
+        mockSwipeDir = dirs[Math.floor(Math.random() * dirs.length)];
+        mockSwipeEnd = now + 300;
+        mockNextSwipe = now + 2500;
+      }
+      const direction = now < mockSwipeEnd ? mockSwipeDir : 'None';
+      this._emit({ type: 'nav_direction', data: { direction, timestamp: now }, timestamp: now });
+    }, 10));
   }
   close() {
     this._timers.forEach(t => clearInterval(t));
@@ -671,6 +673,26 @@ function setVelocity(v) {
 }
 
 // ── Direction navigation ───────────────────────────────────────────────
+// nav_direction streams ~100 Hz: 'None' at rest, a burst of one direction per swipe (~300 ms).
+const SWIPE_LOCK_MS  = 400;  // after a swipe, ignore everything (return swing, flicker)
+const SWIPE_REARM_MS = 150;  // 'None' must hold this long before the next swipe can fire
+let swipeArmed = true, lockedUntil = 0, noneSince = null;
+
+function swipeFromFrame(data) {
+  const dir = data.direction;
+  const now = data.timestamp ?? Date.now();   // server clock, unaffected by WebSocket batching
+  if (dir === 'None') {
+    noneSince ??= now;
+    if (!swipeArmed && now >= lockedUntil && now - noneSince >= SWIPE_REARM_MS) swipeArmed = true;
+    return null;
+  }
+  noneSince = null;
+  if (!swipeArmed || now < lockedUntil) return null;
+  swipeArmed = false;
+  lockedUntil = now + SWIPE_LOCK_MS;
+  return dir;  // fires exactly once per swipe
+}
+
 function handleDirection(dir) {
   const row = Math.floor(selectedPad / 4);
   const col = selectedPad % 4;
@@ -684,18 +706,27 @@ function handleDirection(dir) {
 
 // ── Mudra Connection ───────────────────────────────────────────────────
 const ws = new MudraWebSocket('ws://127.0.0.1:8766');
+let statusTimer;
 
 ws.onopen = () => {
   ws.send(JSON.stringify({ command: 'subscribe', signal: 'gesture' }));
   ws.send(JSON.stringify({ command: 'subscribe', signal: 'nav_direction' }));
-  ws.send(JSON.stringify({ command: 'subscribe', signal: 'pressure' }));
+  // No pressure subscription: gesture and pressure are mutually exclusive, and pads are
+  // hit with gestures. Velocity is set locally with the [ ] keys.
+  // The server sends no unsolicited frames: ask for band state now, then every 2 s
+  const askStatus = () => { try { ws.send(JSON.stringify({ command: 'get_status' })); } catch {} };
+  askStatus();
+  clearInterval(statusTimer);
+  statusTimer = setInterval(askStatus, 2000);
 };
 
 ws.onmessage = (e) => {
   let msg; try { msg = JSON.parse(e.data); } catch { return; }
 
-  if (msg.type === 'connection_status') {
-    const ok = msg.data?.status === 'connected';
+  if (msg.type === 'status') {
+    // get_status response — the band is connected only when it reports firmware + serial
+    const dev = msg.data?.device || {};
+    const ok = Boolean(dev.firmware && dev.serial_number);
     document.getElementById('connDot').className = 'conn-dot' + (ok ? ' live' : '');
     document.getElementById('connLabel').textContent = ok ? 'Band Connected' : 'Waiting for Band…';
     return;
@@ -716,15 +747,16 @@ ws.onmessage = (e) => {
     }
   }
   if (msg.type === 'nav_direction') {
-    document.getElementById('hudDir').textContent = d.direction || '—';
-    handleDirection(d.direction);
-  }
-  if (msg.type === 'pressure') {
-    setVelocity(d.normalized ?? d.value / 100);
+    const swipe = swipeFromFrame(d);   // one action per swipe, never per frame
+    if (swipe) {
+      document.getElementById('hudDir').textContent = swipe;
+      handleDirection(swipe);
+    }
   }
 };
 
 ws.onclose = () => {
+  clearInterval(statusTimer);
   document.getElementById('connDot').className = 'conn-dot';
   document.getElementById('connLabel').textContent = 'Simulated';
 };

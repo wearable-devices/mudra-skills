@@ -448,6 +448,7 @@
     const MAX_LOG_LINES = 80;
     const PRESSURE_WINDOW = 5;
     const EMG_BUFFER_SIZE = 500;
+    const SIGNAL_EMG = 'snc'; // shown to users as EMG
     const STATUS_POLL_INTERVAL = 2000;
     const BACKOFF_SCHEDULE = [1000, 2000, 5000, 10000];
 
@@ -522,7 +523,7 @@
       updateModeUi();
       resetMotionState();
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ["navigation", "button", "nav_direction", "imu_acc", "imu_gyro"].forEach(s => {
+        ["navigation", "button", "nav_direction", "imu_acc", "imu_gyro", SIGNAL_EMG].forEach(s => {
           subscriptionRecord.delete(s);
           send({ command: "unsubscribe", signal: s });
         });
@@ -598,13 +599,13 @@
 
       // Signal frames
       if (msg.type === "gesture") handleGesture(msg.data);
-      if (msg.type === "pressure") handlePressure(msg.data);
+      if (msg.type === "direct_pressure") handlePressure(msg.data);   // only if subscribed instead of gesture
       if (msg.type === "button") handleButton(msg.data);
       if (msg.type === "navigation") handleNavigation(msg.data);
       if (msg.type === "nav_direction") handleNavDirection(msg.data);
       if (msg.type === "imu_acc") handleImuAcc(msg.data);
       if (msg.type === "imu_gyro") handleImuGyro(msg.data);
-      if (msg.type === "emg") handleEmg(msg.data);
+      if (msg.type === SIGNAL_EMG) handleEmg(msg.data);
     }
 
     // ─── Connection label ─────────────────────────────────────────────────────
@@ -670,10 +671,13 @@
     // ─── Signal subscriptions ─────────────────────────────────────────────────
 
     function getActiveSignalNames() {
-      const base = ["gesture", "pressure", "emg"];
+      // gesture drives the discrete actions. A pressure-driven app subscribes "direct_pressure"
+      // (default) or "pinch_pressure" here INSTEAD of "gesture" — never both.
+      const base = ["gesture"];
       if (controlMode === "pointer") return [...base, "navigation", "button"];
       if (controlMode === "direction") return [...base, "nav_direction"];
-      return [...base, "imu_acc", "imu_gyro"];
+      // EMG (snc) only exists inside the IMU+Biometric bundle
+      return [...base, "imu_acc", "imu_gyro", SIGNAL_EMG];
     }
 
     function subscribeActiveSignals() {
@@ -735,10 +739,44 @@
       render();
     }
 
+    // nav_direction streams ~100 Hz: 'None' at rest, a burst of one direction per swipe (~300 ms).
+    const SWIPE_LOCK_MS  = 400;  // after a swipe, ignore everything (return swing, flicker)
+    const SWIPE_REARM_MS = 150;  // 'None' must hold this long before the next swipe can fire
+    let swipeArmed = true, lockedUntil = 0, noneSince = null;
+
+    function swipeFromFrame(data) {
+      const dir = data.direction;
+      const now = data.timestamp ?? Date.now();   // server clock, unaffected by WebSocket batching
+      if (dir === 'None') {
+        noneSince ??= now;
+        if (!swipeArmed && now >= lockedUntil && now - noneSince >= SWIPE_REARM_MS) swipeArmed = true;
+        return null;
+      }
+      noneSince = null;
+      if (!swipeArmed || now < lockedUntil) return null;
+      swipeArmed = false;
+      lockedUntil = now + SWIPE_LOCK_MS;
+      return dir;  // fires exactly once per swipe
+    }
+
+    // Sim panel / keyboard: inject one swipe the way the band streams it — 300 ms of the
+    // direction, then 300 ms of 'None' (enough to pass SWIPE_LOCK_MS and re-arm swipeFromFrame).
+    function simSwipe(direction, emitFrame) {
+      const t0 = Date.now();
+      for (let i = 0; i < 60; i++) {
+        setTimeout(() => emitFrame({ direction: i < 30 ? direction : 'None', timestamp: t0 + i * 10 }), i * 10);
+      }
+    }
+
     function handleNavDirection(data = {}) {
-      state.navDirection = data.direction || "None";
-      ui.navDirectionValue.textContent = state.navDirection;
-      if (state.navDirection !== "None") pulse(ui.navDirectionValue);
+      const swipe = swipeFromFrame(data);   // one action per swipe, never per frame
+      if (swipe) onSwipe(swipe);
+    }
+
+    function onSwipe(direction) {
+      state.navDirection = direction;
+      ui.navDirectionValue.textContent = direction;
+      pulse(ui.navDirectionValue);
     }
 
     function handleImuAcc(data = {}) {
@@ -861,7 +899,7 @@
           if (event.key === "ArrowDown")  handleNavigation({ delta_x: 0, delta_y:  step });
         } else if (controlMode === "direction") {
           const dirMap = { ArrowLeft: "Left", ArrowRight: "Right", ArrowUp: "Up", ArrowDown: "Down" };
-          handleNavDirection({ direction: dirMap[event.key] || "None" });
+          if (dirMap[event.key] && !event.repeat) simSwipe(dirMap[event.key], handleNavDirection);   // a whole swipe: burst + 'None'
         } else {
           const ax = state.imuAcc[0] + (event.key === "ArrowRight" ? 0.12 : event.key === "ArrowLeft" ? -0.12 : 0);
           const ay = state.imuAcc[1] + (event.key === "ArrowDown"  ? 0.12 : event.key === "ArrowUp"   ? -0.12 : 0);
@@ -939,7 +977,6 @@
       const ACTIONS = [
         { label: "Tap to interact",  mudra: "gesture: pinch",         manual: "Space" },
         { label: "Hold to select",   mudra: "button: hold",           manual: "Shift" },
-        { label: "Adjust pressure",  mudra: "pressure (thumb-index)", manual: "[ / ]" },
         { label: "Move pointer",     mudra: "navigation: cursor",     manual: "Arrow keys" },
       ];
 

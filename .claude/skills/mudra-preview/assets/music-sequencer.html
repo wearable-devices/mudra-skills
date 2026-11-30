@@ -113,9 +113,9 @@
 <script>
 /* ── Mudra Protocol Connection (v2) ────────────────────────── */
 const WS_URL = 'ws://127.0.0.1:8766';
-const SIGNALS = ['gesture', 'navigation', 'pressure'];
+const SIGNALS = ['gesture', 'navigation'];
 
-let ws, reconnectTimer, simTimer;
+let ws, reconnectTimer, simTimer, statusTimer;
 let wsOpen = false, deviceReady = false, simulating = true;
 const bus = {};
 
@@ -129,18 +129,25 @@ function connect() {
     ws.onopen = () => {
       wsOpen = true; stopSim(); updateStatus();
       SIGNALS.forEach(s => send({ command: 'subscribe', signal: s }));
+      // The server sends no unsolicited frames: ask for band state now, then every 2 s
+      send({ command: 'get_status' });
+      clearInterval(statusTimer);
+      statusTimer = setInterval(() => send({ command: 'get_status' }), 2000);
     };
     ws.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data);
-        if (msg.type === 'connection_status') {
-          deviceReady = msg.data?.status === 'connected';
+        if (msg.type === 'status') {
+          // get_status response — the band is connected only when it reports firmware + serial
+          const dev = msg.data?.device || {};
+          deviceReady = Boolean(dev.firmware && dev.serial_number);
           updateStatus(); return;
         }
         emit(msg.type, msg.data);
       } catch {}
     };
     ws.onclose = () => {
+      clearInterval(statusTimer);
       wsOpen = false; deviceReady = false; updateStatus();
       startSim();
       clearTimeout(reconnectTimer);
@@ -166,9 +173,6 @@ function startSim() {
   let t = 0;
   simTimer = setInterval(() => {
     t += 0.05;
-    /* simulate pressure for velocity */
-    const n = Math.max(0, Math.min(1, 0.4 + 0.25 * Math.sin(t * 0.6) + (Math.random() - 0.5) * 0.1));
-    emit('pressure', { value: Math.round(n * 100), normalized: n, timestamp: Date.now() });
     /* simulate navigation */
     if (Math.random() < 0.04) {
       emit('navigation', { delta_x: Math.round((Math.random() - 0.5) * 6), delta_y: Math.round((Math.random() - 0.5) * 4), timestamp: Date.now() });
@@ -410,7 +414,9 @@ on('navigation', (d) => {
   if (changed) updateGrid();
 });
 
-on('pressure', (d) => {
+// Not a Mudra signal here: gesture and pressure are mutually exclusive, and this app is
+// gesture-driven. The [ ] keys still adjust the step velocity locally.
+function setVelocity(d) {
   velocity = Math.max(0, Math.min(1, d.normalized ?? d.value / 100));
   /* update the velocity for the cell under the cursor if it is active */
   if (grid[cursorRow][cursorCol]) {
@@ -419,7 +425,7 @@ on('pressure', (d) => {
   }
   document.getElementById('velFill').style.width = Math.round(velocity * 100) + '%';
   document.getElementById('velVal').textContent = Math.round(velocity * 100) + '%';
-});
+}
 
 /* ── Keyboard Fallback ─────────────────────────────────────── */
 let kbVelocity = 0.5;
@@ -436,11 +442,11 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.key === ']') {
     kbVelocity = Math.min(1, kbVelocity + 0.08);
-    emit('pressure', { value: Math.round(kbVelocity * 100), normalized: kbVelocity, timestamp: Date.now() });
+    setVelocity({ value: Math.round(kbVelocity * 100), normalized: kbVelocity, timestamp: Date.now() });
   }
   if (e.key === '[') {
     kbVelocity = Math.max(0, kbVelocity - 0.08);
-    emit('pressure', { value: Math.round(kbVelocity * 100), normalized: kbVelocity, timestamp: Date.now() });
+    setVelocity({ value: Math.round(kbVelocity * 100), normalized: kbVelocity, timestamp: Date.now() });
   }
 });
 

@@ -953,11 +953,12 @@
   <script>
     // ============================================================
     // MUDRA DUEL v2 — Neural Network Gesture Recognition
-    // Signals: imu_acc + imu_gyro + emg + gesture
+    // Signals: imu_acc + imu_gyro + snc (EMG) + gesture
     // 3 gestures: rock, paper, scissors (no idle)
     // ============================================================
 
     const WS_URL = "ws://127.0.0.1:8766";
+    const SIGNAL_EMG = 'snc'; // shown to users as EMG
     const EMG_BUF = 500;
     const GESTURES = ["rock", "paper", "scissors"];
     const ICONS = { rock: "\u{270A}", paper: "\u{270B}", scissors: "\u{270C}" };
@@ -967,7 +968,7 @@
       scissors: { name: "Scissors", hint: "Index + middle finger in V shape, other fingers CLOSED.", icon: "\u{270C}" }
     };
 
-    let ws, reconnTimer;
+    let ws, reconnTimer, statusTimer;
 
     const S = {
       wsConnected: false, deviceConnected: false,
@@ -1424,21 +1425,27 @@
     // ============ CONNECTION ============
     function connect() {
       ws = new WebSocket(WS_URL);
-      ws.onopen = () => { S.wsConnected = true; updateStatus(); subscribeSignals(); };
-      ws.onclose = () => { S.wsConnected = false; updateStatus(); scheduleReconnect(); };
+      ws.onopen = () => {
+        S.wsConnected = true; updateStatus(); subscribeSignals();
+        // The server sends no unsolicited frames: ask for band state now, then every 2 s
+        send({ command: "get_status" });
+        clearInterval(statusTimer);
+        statusTimer = setInterval(() => send({ command: "get_status" }), 2000);
+      };
+      ws.onclose = () => { clearInterval(statusTimer); S.wsConnected = false; S.deviceConnected = false; updateStatus(); scheduleReconnect(); };
       ws.onerror = () => { S.wsConnected = false; updateStatus(); };
       ws.onmessage = (e) => {
         let msg; try { msg = JSON.parse(e.data); } catch { return; }
-        if (msg.type === "connection_status") { S.deviceConnected = msg.data?.status === "connected"; updateStatus(); return; }
+        if (msg.type === "status") { const dev = msg.data?.device || {}; S.deviceConnected = Boolean(dev.firmware && dev.serial_number); updateStatus(); return; }
         if (msg.type === "imu_acc") handleImu("acc", msg.data);
         if (msg.type === "imu_gyro") handleImu("gyro", msg.data);
-        if (msg.type === "emg") handleEmg(msg.data);
+        if (msg.type === SIGNAL_EMG) handleEmg(msg.data);
         if (msg.type === "gesture") handleMudraGesture(msg.data);
       };
     }
 
     function subscribeSignals() {
-      ["imu_acc", "imu_gyro", "emg", "gesture"].forEach(signal => send({ command: "subscribe", signal }));
+      ["imu_acc", "imu_gyro", SIGNAL_EMG, "gesture"].forEach(signal => send({ command: "subscribe", signal }));
     }
 
     function send(p) { if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(p)); }

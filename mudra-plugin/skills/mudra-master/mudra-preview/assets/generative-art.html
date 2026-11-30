@@ -93,9 +93,11 @@
 <script>
 /* ── Mudra Protocol Connection (v2) ────────────────────────── */
 const WS_URL = 'ws://127.0.0.1:8766';
-const SIGNALS = ['imu_acc', 'imu_gyro', 'pressure', 'gesture'];
+const SIGNAL_EMG = 'snc'; // shown to users as EMG
+// IMU+Biometric bundle (imu_acc + imu_gyro + snc) is inseparable; gesture drives the actions.
+const SIGNALS = ['imu_acc', 'imu_gyro', SIGNAL_EMG, 'gesture'];
 
-let ws, reconnectTimer, simTimer;
+let ws, reconnectTimer, simTimer, statusTimer;
 let wsOpen = false, deviceReady = false, simulating = true;
 const bus = {};
 
@@ -109,18 +111,25 @@ function connect() {
     ws.onopen = () => {
       wsOpen = true; stopSim(); updateStatus();
       SIGNALS.forEach(s => send({ command: 'subscribe', signal: s }));
+      // The server sends no unsolicited frames: ask for band state now, then every 2 s
+      send({ command: 'get_status' });
+      clearInterval(statusTimer);
+      statusTimer = setInterval(() => send({ command: 'get_status' }), 2000);
     };
     ws.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data);
-        if (msg.type === 'connection_status') {
-          deviceReady = msg.data?.status === 'connected';
+        if (msg.type === 'status') {
+          // get_status response — the band is connected only when it reports firmware + serial
+          const dev = msg.data?.device || {};
+          deviceReady = Boolean(dev.firmware && dev.serial_number);
           updateStatus(); return;
         }
         emit(msg.type, msg.data);
       } catch {}
     };
     ws.onclose = () => {
+      clearInterval(statusTimer);
       wsOpen = false; deviceReady = false; updateStatus();
       startSim();
       clearTimeout(reconnectTimer);
@@ -163,9 +172,6 @@ function startSim() {
       ],
       frequency: 100, timestamp: Date.now()
     });
-    /* Varying pressure */
-    const n = 0.35 + 0.3 * Math.sin(t * 0.3) + (Math.random() - 0.5) * 0.05;
-    emit('pressure', { value: Math.round(n * 100), normalized: Math.max(0, Math.min(1, n)), timestamp: Date.now() });
     /* Occasional gestures */
     if (Math.random() < 0.003) {
       const g = ['tap', 'double_tap', 'twist', 'double_twist'];
@@ -256,11 +262,13 @@ on('imu_gyro', (d) => {
   gyroZ = v[2];
 });
 
-on('pressure', (d) => {
+// Not a Mudra signal here: gesture and pressure are mutually exclusive, and this app is
+// gesture-driven. The [ ] keys still adjust the density locally.
+function setDensity(d) {
   pressure = Math.max(0, Math.min(1, d.normalized ?? d.value / 100));
   densityFillEl.style.width = Math.round(pressure * 100) + '%';
   densityValEl.textContent = Math.round(pressure * 100) + '%';
-});
+}
 
 on('gesture', (d) => {
   const t = d.type || '';
@@ -278,11 +286,11 @@ document.addEventListener('keydown', (e) => {
   if (e.code === 'KeyC') { clearCanvas(); }
   if (e.key === ']') {
     kbPressure = Math.min(1, kbPressure + 0.06);
-    emit('pressure', { value: Math.round(kbPressure * 100), normalized: kbPressure, timestamp: Date.now() });
+    setDensity({ value: Math.round(kbPressure * 100), normalized: kbPressure, timestamp: Date.now() });
   }
   if (e.key === '[') {
     kbPressure = Math.max(0, kbPressure - 0.06);
-    emit('pressure', { value: Math.round(kbPressure * 100), normalized: kbPressure, timestamp: Date.now() });
+    setDensity({ value: Math.round(kbPressure * 100), normalized: kbPressure, timestamp: Date.now() });
   }
 });
 document.addEventListener('keyup', (e) => { keys[e.code] = false; });

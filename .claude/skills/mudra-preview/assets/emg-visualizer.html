@@ -124,9 +124,12 @@
 <script>
 /* ── Mudra Protocol Connection (v2) ────────────────────────── */
 const WS_URL = 'ws://127.0.0.1:8766';
-const SIGNALS = ['emg', 'gesture', 'pressure'];
+const SIGNAL_EMG = 'snc'; // shown to users as EMG
+// IMU+Biometric bundle (imu_acc + imu_gyro + snc) is inseparable — subscribe all three
+// even though only EMG is drawn. gesture drives freeze / clear / view.
+const SIGNALS = [SIGNAL_EMG, 'imu_acc', 'imu_gyro', 'gesture'];
 
-let ws, reconnectTimer, simTimer;
+let ws, reconnectTimer, simTimer, statusTimer;
 let wsOpen = false, deviceReady = false, simulating = true;
 const bus = {};
 
@@ -140,18 +143,25 @@ function connect() {
     ws.onopen = () => {
       wsOpen = true; stopSim(); updateStatus();
       SIGNALS.forEach(s => send({ command: 'subscribe', signal: s }));
+      // The server sends no unsolicited frames: ask for band state now, then every 2 s
+      send({ command: 'get_status' });
+      clearInterval(statusTimer);
+      statusTimer = setInterval(() => send({ command: 'get_status' }), 2000);
     };
     ws.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data);
-        if (msg.type === 'connection_status') {
-          deviceReady = msg.data?.status === 'connected';
+        if (msg.type === 'status') {
+          // get_status response — the band is connected only when it reports firmware + serial
+          const dev = msg.data?.device || {};
+          deviceReady = Boolean(dev.firmware && dev.serial_number);
           updateStatus(); return;
         }
         emit(msg.type, msg.data);
       } catch {}
     };
     ws.onclose = () => {
+      clearInterval(statusTimer);
       wsOpen = false; deviceReady = false; updateStatus();
       startSim();
       clearTimeout(reconnectTimer);
@@ -179,7 +189,7 @@ function startSim() {
     t += 0.05;
     // Generate realistic EMG data with varying amplitude and frequency
     const burstEnvelope = 0.5 + 0.5 * Math.sin(t * 0.15);
-    emit('emg', {
+    emit(SIGNAL_EMG, {
       values: [
         burstEnvelope * (0.4 * Math.sin(t * 3.7 + Math.sin(t * 0.8)) + 0.15 * Math.sin(t * 11.3) + (Math.random() - 0.5) * 0.2),
         burstEnvelope * (0.35 * Math.cos(t * 4.1 + Math.cos(t * 0.6)) + 0.12 * Math.sin(t * 13.7) + (Math.random() - 0.5) * 0.18),
@@ -187,9 +197,6 @@ function startSim() {
       ],
       frequency: 1000, timestamp: Date.now()
     });
-    // Gentle pressure
-    const n = Math.max(0, Math.min(1, 0.5 + 0.2 * Math.sin(t * 0.3)));
-    emit('pressure', { value: Math.round(n * 100), normalized: n, timestamp: Date.now() });
     // Occasional gestures
     if (Math.random() < 0.002) {
       const g = ['tap', 'double_tap', 'twist', 'double_twist'];
@@ -237,7 +244,7 @@ resizeCanvases();
 window.addEventListener('resize', resizeCanvases);
 
 /* ── Signal Handlers ───────────────────────────────────────── */
-on('emg', (d) => {
+on(SIGNAL_EMG, (d) => {
   if (frozen) return;
   // values is [[ch1_samples], [ch2_samples], [ch3_samples]] — one list per
   // channel, ~18 samples each. Shift every sample in; a flat [n1, n2, n3]
@@ -268,13 +275,15 @@ on('gesture', (d) => {
   }
 });
 
-on('pressure', (d) => {
+// Not a Mudra signal here: gesture and pressure are mutually exclusive, and this app is
+// gesture-driven. The [ ] keys still adjust the vertical scale locally.
+function setVerticalScale(d) {
   const p = Math.max(0, Math.min(1, d.normalized ?? d.value / 100));
   // Map pressure to vertical scale: 0.2x to 3.0x
   vScale = 0.2 + p * 2.8;
   document.getElementById('scaleVal').textContent = vScale.toFixed(1) + 'x';
   document.getElementById('scaleFill').style.width = Math.round(p * 100) + '%';
-});
+}
 
 /* ── Render Loop ───────────────────────────────────────────── */
 const channelColors = ['--ch0', '--ch1', '--ch2'];
@@ -374,12 +383,12 @@ document.addEventListener('keydown', (e) => {
   if (e.key === ']') {
     vScale = Math.min(3, vScale + 0.2);
     const p = (vScale - 0.2) / 2.8;
-    emit('pressure', { value: Math.round(p * 100), normalized: p, timestamp: Date.now() });
+    setVerticalScale({ value: Math.round(p * 100), normalized: p, timestamp: Date.now() });
   }
   if (e.key === '[') {
     vScale = Math.max(0.2, vScale - 0.2);
     const p = (vScale - 0.2) / 2.8;
-    emit('pressure', { value: Math.round(p * 100), normalized: p, timestamp: Date.now() });
+    setVerticalScale({ value: Math.round(p * 100), normalized: p, timestamp: Date.now() });
   }
 });
 

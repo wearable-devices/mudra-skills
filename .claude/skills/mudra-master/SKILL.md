@@ -1,6 +1,6 @@
 ---
 name: mudra-master
-version: 3.2.0
+version: 3.3.0
 description: Master router for Mudra Band app builds. Use when the user describes an app, experience, prototype, timer, counter, or tool to build with the Mudra Band but has not made clear whether they want a 2D (flat/screen) or 3D (spatial/XR/VR/AR) version. This skill classifies the prompt deterministically and hands off the original prompt verbatim to either mudra-preview (2D) or mudra-xr (3D), asking exactly one 2D-or-3D disambiguation question only when the dimension cannot be inferred. Do not use for pure code edits, repo questions, or any request that is not a Mudra-app build.
 ---
 # Mudra Master Skill
@@ -151,8 +151,8 @@ user prompt
 
 The locked onboarding modal contract (DOM, CSS, JS, branding string, close behavior, app-aware filter) is owned by the **child** skills:
 
-- 2D apps → `mudra-preview/references/promt.md` § "Onboarding Modal (mandatory, STRICT) — feature 008-strict-onboarding-templates" — see "Close behavior" subsection
-- 3D apps → `mudra-xr/references/promt.md` § "Section 17" **and** `mudra-xr-2/references/xr_build_rules.md` § "§21" — both encode the same locked contract including the close-behavior table.
+- 2D apps → `mudra-preview/references/prompt.md` § "Onboarding Modal (mandatory, STRICT) — feature 008-strict-onboarding-templates" — see "Close behavior" subsection
+- 3D apps → `mudra-xr/references/prompt.md` § "Section 17" **and** `mudra-xr-2/references/xr_build_rules.md` § "§21" — both encode the same locked contract including the close-behavior table.
 
 Binding contracts live at `specs/008-strict-onboarding-templates/contracts/onboarding-block.md` and `…/actions-array.md`.
 
@@ -171,6 +171,88 @@ This router MUST NOT:
 - Override or weaken any rule in the child contract (FR-012, FR-019).
 
 The verbatim-prompt rule above already implies all of this — the router never modifies the user's prompt. This subsection exists to make the deferral explicit so future router edits do not accidentally introduce onboarding rules at the router layer.
+
+## Signal naming and swipe debounce — hard rules (enforced by children)
+
+The router never wires signals, but every app it routes to must follow
+these rules, and nothing at the router layer may contradict it.
+
+**Hard rule — EMG is `snc` on the wire.** The signal users know as
+"EMG" has the wire name `snc` (SNC — Sensorized Neuromusculature
+Complex). Subscribe with `snc`; frames arrive as `type: "snc"`;
+`get_status` reports it under `subscriptions.snc`. All UI text says
+"EMG". **Never send `emg`** — it is not a signal name and the server
+rejects it. Generated code defines, once:
+
+```js
+const SIGNAL_EMG = 'snc'; // shown to users as EMG
+```
+
+and uses `SIGNAL_EMG` everywhere the wire name appears — subscribe
+commands, `msg.type` checks and `case` labels, subscription keys, and
+signal arrays. Never write a bare `'emg'` or `'snc'` string for it.
+
+**Required pattern — debounce `nav_direction` with `swipeFromFrame`.** `nav_direction` is
+**not** a discrete event. MudraLink streams it at ~100 Hz while subscribed:
+`direction` is `'None'` at rest, and one swipe is a ~300 ms burst of ~30
+frames carrying the same direction. Acting on every non-`'None'` frame fires
+~30 actions per swipe. Every app that subscribes to `nav_direction` includes
+this function unchanged and routes **every** frame through it — one action per
+swipe, never per frame:
+
+```js
+// nav_direction streams ~100 Hz: 'None' at rest, a burst of one direction per swipe (~300 ms).
+const SWIPE_LOCK_MS  = 400;  // after a swipe, ignore everything (return swing, flicker)
+const SWIPE_REARM_MS = 150;  // 'None' must hold this long before the next swipe can fire
+let swipeArmed = true, lockedUntil = 0, noneSince = null;
+
+function swipeFromFrame(data) {
+  const dir = data.direction;
+  const now = data.timestamp ?? Date.now();   // server clock, unaffected by WebSocket batching
+  if (dir === 'None') {
+    noneSince ??= now;
+    if (!swipeArmed && now >= lockedUntil && now - noneSince >= SWIPE_REARM_MS) swipeArmed = true;
+    return null;
+  }
+  noneSince = null;
+  if (!swipeArmed || now < lockedUntil) return null;
+  swipeArmed = false;
+  lockedUntil = now + SWIPE_LOCK_MS;
+  return dir;  // fires exactly once per swipe
+}
+
+// in ws.onmessage — one action per swipe, never per frame
+if (msg.type === 'nav_direction') {
+  const swipe = swipeFromFrame(msg.data);   // null for every frame but the first of a swipe
+  if (swipe) onSwipe(swipe);                // 'Right' | 'Left' | 'Up' | 'Down' | 'Roll Left' | 'Roll Right'
+}
+```
+
+Sim-panel buttons and keyboard fallbacks either call `onSwipe(direction)`
+directly (one click is one swipe) or, when they must use the same path as
+real frames, inject a **whole** swipe — the direction burst and the trailing
+`'None'` frames — because `swipeFromFrame` re-arms only after `'None'` has
+held for 150 ms. A single synthetic frame fires once and then locks forever:
+
+```js
+// Sim panel / keyboard: inject one swipe the way the band streams it — 300 ms of the
+// direction, then 300 ms of 'None' (enough to pass SWIPE_LOCK_MS and re-arm swipeFromFrame).
+function simSwipe(direction, emitFrame) {
+  const t0 = Date.now();
+  for (let i = 0; i < 60; i++) {
+    setTimeout(() => emitFrame({ direction: i < 30 ? direction : 'None', timestamp: t0 + i * 10 }), i * 10);
+  }
+}
+```
+
+Mocks stream `nav_direction` the same way (`'None'` at rest, a ~300 ms burst
+per swipe). `validate.mjs` fails any example that subscribes to
+`nav_direction` without `swipeFromFrame`.
+
+The full rules live in `mudra-preview/references/prompt.md` and
+`mudra-xr/references/prompt.md`. Like the onboarding contract above, the
+router never injects them into `args` — the verbatim-prompt rule still
+applies.
 
 ## Guarantees (invariants the router must preserve)
 
