@@ -19,7 +19,7 @@ Versioning is driven by `mudra-plugin/package.json` — the single source of tru
 ### Changed
 
 - `mudra-preview` and `mudra-xr`: every generated app, HTML or native (`ios`, `flutter`, `java`, `python`), is a client of Mudra Link. With the Mudra Studio MCP server connected, call `link_app` once and `studio_protocol`. Do not add a `mudra_sdk` dependency. Mudra Link must be open, the user signed in, and the band license set. This replaces the paragraph that called `plan` for a native app.
-- `mudra-preview` and `mudra-xr` keep a short **Standalone SDK (disabled)** section: call `plan` and the panel tools only when `tools/list` lists them. A standalone app links SDK binaries, never SDK source, and must not run while Mudra Link holds the band. Turning on standalone on the server needs no new skill release.
+- `mudra-preview` and `mudra-xr` keep a short **Standalone SDK (disabled)** section: call `plan` and the panel tools only when `tools/list` lists them. A standalone app links SDK binaries, never SDK source, and must not run while Mudra Link holds the band. Turning on standalone on the server needs no new skill release. On that path the EMG feature is `snc` on the wire and "EMG" on screen. Never send `emg`.
 - A second WebSocket client is a read-only observer (same frames, no commands), not rejected.
 - `.github/mcp-mudra.json` still attaches only the local server, `http://127.0.0.1:8000/mcp`. A comment records the release URL that the Mudra Studio MCP row shows.
 - `mudra-preview` keeps full example apps in `assets/` only. `references/prompt.md` no longer pastes them.
